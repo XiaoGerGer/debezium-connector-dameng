@@ -422,6 +422,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         return openTransactions;
     }
 
+    public List<OpenTransactionDetails> openTransactionDetails() {
+        return transactions.values().stream().filter(Transaction::isOpen)
+                .map(tx -> new OpenTransactionDetails(tx.id, tx.startLsn, tx.recordCount)).toList();
+    }
+
     public long windowBytes() {
         return windowBytes;
     }
@@ -481,6 +486,13 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
             // A snapshot frontier covers every transaction through its LSN.
             return transactionId == null || candidateId.compareTo(transactionId) < 0;
         }
+    }
+
+    /**
+     * Metadata for diagnostics, including open transactions with no buffered rows.
+     * The start LSN is the retained replay position and may be bounded by the transaction baseline.
+     */
+    public record OpenTransactionDetails(String id, long startLsn, long recordCount) {
     }
 
     public final class Transaction {

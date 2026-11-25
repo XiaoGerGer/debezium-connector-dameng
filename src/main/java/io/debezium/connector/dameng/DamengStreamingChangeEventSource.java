@@ -50,9 +50,9 @@ import io.debezium.util.Clock;
 /**
  * Reads DM archive logs in commit order. The persisted LSN is a replay position,
  * separate from the commit LSN and statement ordinal of the last delivered event.
- * Discovery advances through new ranges. A boundary for an earlier transaction triggers
- * reconstruction before delivery so that rollback flags are definitive and the replay
- * position cannot advance past an unfinished transaction.
+ * Discovery advances through new ranges. Retained transactions are reconstructed on each
+ * advancing window so that historical rollback flags are reconsidered before delivery and
+ * the replay position cannot advance past an unfinished transaction.
  */
 public final class DamengStreamingChangeEventSource implements StreamingChangeEventSource<DamengPartition, DamengOffsetContext> {
     private static final Logger LOGGER = LoggerFactory.getLogger(DamengStreamingChangeEventSource.class);
@@ -126,16 +126,7 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                     config.getMiningWindowStrategy().getValue(), config.getLogMiningWindowMaxBytes(), config.getLogMiningBatchSize());
             metrics.onWindowStarted(offset.getLsn(), scannedThrough, 0);
             while (context.isRunning()) {
-                connection.validateUnchangedCompatibility();
-                if (connection.requiresDatabaseLineage()) {
-                    // Cached transactions may include an unacknowledged old-primary
-                    // tail. A changed source generation requires a fresh buffer.
-                    connection.validateUnchangedPrimary();
-                    connection.validatePrimaryStandbyIdentity(offset);
-                }
-                else {
-                    connection.validateServerRole();
-                }
+                validateBeforeMining();
                 final List<DamengConnection.ArchiveLogFile> archives = archiveWindows ? connection.readArchiveLogFiles() : List.of();
                 final long archived = archiveWindows ? archives.stream().mapToLong(DamengConnection.ArchiveLogFile::lastLsn).max().orElse(0L)
                         : connection.latestArchivedLsn();
@@ -149,29 +140,29 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 else {
                     available = archived;
                 }
+                LOGGER.debug("LSN_CAL_1 available={}, scannedThrough={}", available, scannedThrough);
                 if (available <= scannedThrough) {
                     dispatcher.dispatchHeartbeatEvent(partition, offset);
                     Thread.sleep(Math.max(100L, config.getPollInterval().toMillis()));
                     continue;
                 }
+                // Recovery must retain all unfinished transactions from this position.
                 final long replayLsn = offset.getLsn();
-                // Plan new progress independently of any historical reread. Using
-                // replayLsn here can repeatedly select the same oversized archive.
+                // Select the next end from new progress, independently of historical rereads.
+                // Using replayLsn here can repeatedly select the same oversized archive.
                 final long forwardStart = firstWindow ? replayLsn : scannedThrough + 1;
-                final long end;
-                if (archiveWindows) {
-                    final var selected = LogMinerArchiveWindow.select(archives, forwardStart, scannedThrough, available, config.getLogMiningWindowMaxBytes());
-                    end = selected.endLsn();
-                    metrics.onArchiveWindowSelected(selected, end - scannedThrough, config.getLogMiningWindowMaxBytes());
-                    LOGGER.debug("Dameng archive window start={}, end={}, files={}, fileBytes={}, budgetBytes={}",
-                            forwardStart, end, selected.fileCount(), selected.fileBytes(), config.getLogMiningWindowMaxBytes());
-                }
-                else {
-                    end = scannedThrough + Math.min(available - scannedThrough, config.getLogMiningBatchSize());
-                }
+                final long end = selectNextEnd(archiveWindows, archives, forwardStart, scannedThrough, available);
                 final long actualSpan = end - scannedThrough;
                 final boolean reconstructed = !firstWindow && buffer.openTransactions() > 0;
+                if (reconstructed) {
+                    for (var transaction : buffer.openTransactionDetails()) {
+                        LOGGER.debug("Dameng retained transaction xid={}, startLsn={}, replayLsn={}, pinsReplay={}, bufferedRecords={}",
+                                transaction.id(), transaction.startLsn(), replayLsn, transaction.startLsn() == replayLsn, transaction.recordCount());
+                    }
+                }
+                // The actual mining start includes retained transactions when reconstruction is needed.
                 final long readStart = reconstructed ? replayLsn : forwardStart;
+                LOGGER.debug("LSN_CAL_2 replayLsn={}, forwardStart={}, end={}, reconstructed={}, readStart={}", replayLsn, forwardStart, end, reconstructed, readStart);
                 metrics.onWindowStarted(replayLsn, scannedThrough, archived);
                 final long windowStarted = System.nanoTime();
                 if (replayLsn < forwardStart) {
@@ -192,32 +183,18 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 if (!context.isRunning()) {
                     return;
                 }
-                // A graceful switchover can demote a still-connected session.
-                // Validate before publishing the window instead of mining a standby.
-                connection.validateUnchangedPrimary();
-                connection.validateUnchangedCompatibility();
-                if (config.isStandbyMiningEnabled() && connection.readStandbyProgress().safeLsn() < end) {
-                    throw new SQLException("Dameng standby replay boundary regressed while mining; reconnect before publishing this window", "08006");
-                }
+                validateBeforeDispatch(end);
                 metrics.onWindowCompleted(replayLsn, end, System.nanoTime() - windowStarted);
                 final long dispatchStarted = System.nanoTime();
-                for (Transaction transaction : buffer.committedTransactions()) {
-                    if (!context.isRunning()) {
-                        return;
-                    }
-                    dispatchTransaction(context, partition, transaction);
-                    if (!context.isRunning()) {
-                        return;
-                    }
-                    buffer.release(transaction);
-                }
-                if (!context.isRunning()) {
+                if (!dispatchCommittedTransactions(context, partition, buffer)) {
                     return;
                 }
                 final long dispatchNanos = System.nanoTime() - dispatchStarted;
                 // Individual events retain the old replay position for a restart in the
                 // middle of a transaction. Only a completed scan advances that position.
-                offset.setLsn(buffer.completeWindow(end));
+                final long nextReplayLsn = buffer.completeWindow(end);
+                LOGGER.debug("LSN_CAL_3  LSN_BEFORE={}, LSN_AFTER={}", offset.getLsn(), nextReplayLsn);
+                offset.setLsn(nextReplayLsn);
                 updateTransactionMetrics(buffer);
                 scannedThrough = end;
                 firstWindow = false;
@@ -235,6 +212,67 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
             }
             errorHandler.setProducerThrowable(e);
         }
+    }
+
+    private void validateBeforeMining() throws SQLException {
+        connection.validateUnchangedCompatibility();
+        if (connection.requiresDatabaseLineage()) {
+            // Cached transactions may include an unacknowledged old-primary
+            // tail. A changed source generation requires a fresh buffer.
+            connection.validateUnchangedPrimary();
+            connection.validatePrimaryStandbyIdentity(offset);
+        }
+        else {
+            connection.validateServerRole();
+        }
+    }
+
+    private long selectNextEnd(boolean archiveWindows, List<DamengConnection.ArchiveLogFile> archives, long forwardStart, long scannedThrough, long available) {
+        if (archiveWindows) {
+            return selectArchiveEnd(archives, forwardStart, scannedThrough, available);
+        }
+        return selectFixedEnd(scannedThrough, available);
+    }
+
+    private long selectArchiveEnd(List<DamengConnection.ArchiveLogFile> archives, long forwardStart, long scannedThrough, long available) {
+        final var selected = LogMinerArchiveWindow.select(archives, forwardStart, scannedThrough, available, config.getLogMiningWindowMaxBytes());
+        final long end = selected.endLsn();
+        metrics.onArchiveWindowSelected(selected, end - scannedThrough, config.getLogMiningWindowMaxBytes());
+        LOGGER.debug("Dameng archive window start={}, end={}, files={}, fileBytes={}, budgetBytes={}",
+                forwardStart, end, selected.fileCount(), selected.fileBytes(), config.getLogMiningWindowMaxBytes());
+        return end;
+    }
+
+    private long selectFixedEnd(long scannedThrough, long available) {
+        return scannedThrough + Math.min(available - scannedThrough, config.getLogMiningBatchSize());
+    }
+
+    private void validateBeforeDispatch(long end) throws SQLException {
+        // A graceful switchover can demote a still-connected session.
+        // Validate before publishing the window instead of mining a standby.
+        connection.validateUnchangedPrimary();
+        connection.validateUnchangedCompatibility();
+        if (config.isStandbyMiningEnabled() && connection.readStandbyProgress().safeLsn() < end) {
+            throw new SQLException("Dameng standby replay boundary regressed while mining; reconnect before publishing this window", "08006");
+        }
+    }
+
+    /**
+     * Returns false if shutdown interrupts dispatch, leaving the replay position unchanged.
+     */
+    private boolean dispatchCommittedTransactions(ChangeEventSourceContext context, DamengPartition partition, LogMinerTransactionBuffer buffer)
+            throws InterruptedException, SQLException {
+        for (Transaction transaction : buffer.committedTransactions()) {
+            if (!context.isRunning()) {
+                return false;
+            }
+            dispatchTransaction(context, partition, transaction);
+            if (!context.isRunning()) {
+                return false;
+            }
+            buffer.release(transaction);
+        }
+        return context.isRunning();
     }
 
     private void readBatch(ChangeEventSourceContext context, long start, long end, LogMinerTransactionBuffer buffer, boolean reconstruction) throws SQLException {
