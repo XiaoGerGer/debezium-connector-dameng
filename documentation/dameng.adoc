@@ -42,6 +42,7 @@ All modes use Dameng JDBC, Dameng physical types and Dameng LogMiner. They do no
 |===
 
 The tested DM 8.1.3.162 build rejects MySQL declarations such as UNSIGNED, JSON, ENUM and ENGINE=InnoDB, and PostgreSQL declarations such as SERIAL, INT4, BYTEA, JSONB and UUID.
+JSONB declarations are accepted by the connector for builds that provide this type; values use the string passthrough described below.
 MySQL-mode ALTER uses MODIFY, RENAME COLUMN and ADD; MODIFY COLUMN, CHANGE COLUMN and ADD AFTER are not supported.
 Changing compatibility or lexical settings requires a new capture baseline if affected logs have been generated.
 
@@ -429,6 +430,12 @@ Parser coverage and real-database executability are separate in link:../src/test
 
 Mappings follow actual JDBC physical types and historical DDL, not merely a declaration's name in another database.
 A Connect BYTES value may serialize as Base64; decimal JSON also depends on the worker converter.
+
+JSONB uses a plain Connect STRING schema, preserving the original JSONB type in schema history.
+Snapshots pass through the JDBC `getString()` value; binary LogMiner values are emitted as uppercase hexadecimal strings prefixed with `0x`.
+These representations can differ: hexadecimal output is the opaque database payload, not decoded JSON text.
+SQL NULL remains null. JSONB binary decoding and unavailable/out-of-row LogMiner expressions are not supported.
+This mapping has parser/converter coverage using a production-supplied binary sample; the local DM 8.1.3.162 rev232765 build rejects JSONB declarations, so real-database JSONB snapshot/streaming compatibility remains unverified.
 
 [cols="3,2,5",options="header"]
 |===

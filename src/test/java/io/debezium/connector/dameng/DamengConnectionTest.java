@@ -42,6 +42,27 @@ import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
 
 class DamengConnectionTest {
+    @ParameterizedTest
+    @ValueSource(ints = { Types.OTHER, Types.BLOB, Types.VARBINARY, Types.VARCHAR })
+    void shouldNormalizeJsonbMetadataAndReadSnapshotAsText(int jdbcType) throws SQLException {
+        try (var connection = spy(new DamengConnection(JdbcConfiguration.create().with("hosts", "localhost:5236").build()))) {
+            doReturn("1").when(connection).getCaseSensitiveFlag();
+            final var metadata = mock(ResultSet.class);
+            when(metadata.getString(4)).thenReturn("DOC");
+            when(metadata.getString(6)).thenReturn("JSONB");
+            when(metadata.getInt(5)).thenReturn(jdbcType);
+            final var column = connection.readTableColumn(metadata, new TableId(null, "APP", "T"), null).orElseThrow().create();
+            assertThat(column.jdbcType()).isEqualTo(Types.OTHER);
+            assertThat(column.typeName()).isEqualTo("JSONB");
+            final var rows = mock(ResultSet.class);
+            when(rows.getString(1)).thenReturn("{\"name\":\"1\"}");
+            assertThat(connection.getColumnValue(rows, 1, column, null)).isEqualTo("{\"name\":\"1\"}");
+            when(rows.getString(1)).thenReturn(null);
+            assertThat(connection.getColumnValue(rows, 1, column, null)).isNull();
+            verify(rows, never()).getBytes(1);
+        }
+    }
+
     @Test
     void shouldNormalizeJdbcTextToTheHistoricalLobType() throws SQLException {
         final var connection = spy(new DamengConnection(JdbcConfiguration.create().with("hosts", "localhost:5236").build()));

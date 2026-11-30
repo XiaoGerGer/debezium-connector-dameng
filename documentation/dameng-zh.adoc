@@ -66,6 +66,7 @@ Connector 自动读取服务器的 `COMPATIBLE_MODE`，仅支持下表中的值�
 |===
 
 语法和类型须以达梦实际接受的声明为准。已测 DM 8.1.3.162 不接受 `UNSIGNED`、`JSON`、`ENUM`、`ENGINE=InnoDB` 等 MySQL 声明，也不接受 `SERIAL`、`INT4`、`BYTEA`、`JSONB`、`UUID` 等 PostgreSQL 声明。
+对于实际支持 JSONB 的数据库构建，Connector 接受其 DDL，并按下文的字符串透传规则处理。
 MySQL 模式的 ALTER 使用 `MODIFY`、`RENAME COLUMN`、`ADD`，不支持 `MODIFY COLUMN`、`CHANGE COLUMN` 或 `ADD ... AFTER`。
 
 各模式的参数校验见 <<dameng-database-setup,数据库准备>>，字段表示与精度限制见 <<dameng-data-types,数据类型映射>>，命名规则见 <<dameng-case-sensitive,标识符大小写>>。
@@ -891,6 +892,12 @@ DDL 语法覆盖和实库可执行性分别记录在模块 `src/test/testing.ado
 
 以下为原生模式、Oracle、MySQL 和 PostgreSQL 兼容模式的默认映射。以实际 JDBC 物理类型和历史 DDL 为依据，不能只按另一数据库同名声明推断。
 JSON 中 bytes 常呈 Base64；Decimal 的 JSON 表示还取决于 Converter 设置，不能把 Connect BYTES 直接理解为业务字符串。
+
+JSONB 使用普通 Connect STRING schema，结构历史保留原类型名 JSONB。
+快照透传 JDBC `getString()` 返回值；LogMiner 返回的二进制值转为带 `0x` 前缀的大写十六进制字符串。
+两种阶段的文本表示可能不同，十六进制字符串是数据库二进制载荷，并未还原为 JSON 文本。
+SQL NULL 仍为 null；暂不支持 JSONB 二进制解码及 LogMiner 的不可用值或外部存储表达式。
+当前覆盖了基于生产二进制样本的解析和转换测试；本地 DM 8.1.3.162 rev232765 拒绝 JSONB 建表，尚未完成支持该类型的实库快照与增量验证。
 
 [cols="3,2,5",options="header"]
 |===

@@ -357,6 +357,7 @@ public final class ColumnDefinitionParser {
             case "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2" -> Types.VARCHAR;
             case "CLOB", "TEXT", "LONGVARCHAR" -> Types.CLOB;
             case "BLOB", "IMAGE", "LONGVARBINARY" -> Types.BLOB;
+            case "JSONB" -> Types.OTHER;
             case "BINARY" -> Types.BINARY;
             case "RAW", "VARBINARY" -> Types.VARBINARY;
             case "DATE" -> typeRules.dateAsTimestamp() ? Types.TIMESTAMP : Types.DATE;

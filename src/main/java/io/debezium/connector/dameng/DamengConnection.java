@@ -954,6 +954,10 @@ public class DamengConnection extends JdbcConnection {
                 // DatabaseMetaData uses DM-specific interval codes, while ResultSetMetaData uses OTHER.
                 editor.jdbcType(Types.OTHER);
             }
+            else if ("JSONB".equalsIgnoreCase(editor.typeName())) {
+                // Preserve JSONB identity while keeping JDBC and historical DDL metadata aligned.
+                editor.jdbcType(Types.OTHER);
+            }
         });
         if (column.isPresent() && column.get().jdbcType() == Types.FLOAT && "FLOAT".equalsIgnoreCase(column.get().typeName())) {
             final var editor = column.get();
@@ -996,6 +1000,10 @@ public class DamengConnection extends JdbcConnection {
 
     @Override
     public Object getColumnValue(ResultSet resultSet, int columnIndex, Column column, Table table) throws SQLException {
+        if ("JSONB".equalsIgnoreCase(column.typeName())) {
+            // JSONB is passed through as text; binary redo uses hexadecimal text separately.
+            return resultSet.getString(columnIndex);
+        }
         if (DamengInterval.isInterval(column)) {
             // Use the standard textual interface, avoiding production dependencies on driver interval classes.
             return resultSet.getString(columnIndex);

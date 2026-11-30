@@ -66,6 +66,9 @@ public final class DamengValueConverters extends JdbcValueConverters {
 
     @Override
     public SchemaBuilder schemaBuilder(Column column) {
+        if ("JSONB".equalsIgnoreCase(column.typeName())) {
+            return SchemaBuilder.string();
+        }
         if (DamengInterval.isInterval(column)) {
             DamengInterval.type(column.typeName());
             return Interval.builder();
@@ -96,13 +99,15 @@ public final class DamengValueConverters extends JdbcValueConverters {
         if (DamengInterval.isInterval(column)) {
             return value -> DamengInterval.convert(value, column);
         }
-        final ValueConverter delegate = isLocalTimeZone(column)
-                ? value -> convertLocalTimeZoneAsUtc(value, column)
-                : useWideTimestampIsoString(column)
-                        ? value -> convertTimestampToUtcIsoString(column, field, value)
-                        : hasVariableScale(column) && decimalMode == DecimalMode.PRECISE
-                                ? value -> convertVariableScale(column, field, value)
-                                : super.converter(column, field);
+        final ValueConverter delegate = "JSONB".equalsIgnoreCase(column.typeName())
+                ? value -> convertJsonbAsString(value, column)
+                : isLocalTimeZone(column)
+                        ? value -> convertLocalTimeZoneAsUtc(value, column)
+                        : useWideTimestampIsoString(column)
+                                ? value -> convertTimestampToUtcIsoString(column, field, value)
+                                : hasVariableScale(column) && decimalMode == DecimalMode.PRECISE
+                                        ? value -> convertVariableScale(column, field, value)
+                                        : super.converter(column, field);
         if (delegate == null) {
             return null;
         }
@@ -110,6 +115,17 @@ public final class DamengValueConverters extends JdbcValueConverters {
         // rebuild it; no global cache can confuse equal names from different tables/versions.
         final ValueConverter normalizer = normalizer(column);
         return value -> convertLogMinerValue(value, column, delegate, normalizer);
+    }
+
+    private static Object convertJsonbAsString(Object value, Column column) {
+        if (value == null || value instanceof String) {
+            return value;
+        }
+        if (value instanceof byte[] bytes) {
+            // This is the opaque DM JSONB payload, not UTF-8 JSON text.
+            return "0x" + HexFormat.of().withUpperCase().formatHex(bytes);
+        }
+        throw new DataException("Unsupported Dameng JSONB value for column " + column.name() + ": " + value.getClass().getName());
     }
 
     @Override

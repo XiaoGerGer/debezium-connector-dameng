@@ -143,7 +143,7 @@ class DamengPostgresCompatibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "SERIAL", "BYTEA", "JSONB", "UUID" })
+    @ValueSource(strings = { "SERIAL", "BYTEA", "UUID" })
     void shouldNotInventPhysicalMappingsForPostgresTypesRejectedByDm(String type) {
         final var tables = new Tables();
         assertThatThrownBy(() -> profile.createDdlParser(environment(Map.of()), StandardCharsets.UTF_8)
