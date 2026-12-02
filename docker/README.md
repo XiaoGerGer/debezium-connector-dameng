@@ -4,7 +4,7 @@ Run `bash docker/build-custom-image.sh --help` from the repository root for buil
 
 ```bash
 bash docker/build-custom-image.sh \
-  --plugin /path/to/debezium-connector-dameng-3.8.0-SNAPSHOT-kafka2-compatible-plugin.tar.gz \
+  --plugin /path/to/debezium-connector-dameng-0.1.0-alpha.2-kafka2-compatible-plugin.tar.gz \
   --image debezium-connect-dameng:custom \
   --output /path/to/debezium-connect-dameng-custom.tar.gz
 ```
