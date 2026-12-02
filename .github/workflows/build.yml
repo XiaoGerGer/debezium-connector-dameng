@@ -17,6 +17,13 @@ permissions:
 jobs:
   unit:
     runs-on: ubuntu-latest
+    env:
+      # Give Maven Central time to recover from runner rate limits.
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count.central=4
+        -Daether.connector.http.retryHandler.interval.central=15000
+        -Daether.transport.http.retryHandler.count.central=4
+        -Daether.transport.http.retryHandler.interval.central=15000
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
