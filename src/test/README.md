@@ -26,7 +26,7 @@ Database tests require Docker and the documented DM image. They create and clean
 | Performance experiments | `dameng-performance-tests,assembly` | Only `*BenchmarkIT` and `*PerformanceIT`; check each experiment's opt-in properties |
 | All Failsafe tests except independent Connect runtime | `dameng-all-tests` | Includes diagnostics and performance; opt-in conditions still apply |
 
-The Connect test profile assembles the Kafka runtime resolved by the pinned Debezium parent. It aligns Jetty to `12.1.11` with the Jetty and EE10 BOMs because this parent manages only the servlet artifact at that version, while Kafka `4.3.1` requests `12.0.34` for the other Jetty components. Keep this test-only alignment consistent when updating the parent. Jetty is not part of the connector plugin archives.
+The Connect test profile assembles the Kafka runtime resolved by the Debezium parent. It aligns Jetty to `12.1.11` with the Jetty and EE10 BOMs because this parent manages only the servlet artifact at that version, while Kafka `4.3.1` requests `12.0.34` for the other Jetty components. Keep this test-only alignment consistent when updating the parent. Jetty is not part of the connector plugin archives.
 
 Add `kafka2-compatible` to verify the packaged connector with Kafka Connect worker `3.9.1`:
 
@@ -92,7 +92,7 @@ The main upgrade required configuration registration API changes and three test 
 
 A separate JaCoCo scope check passed 134 grammar cases plus 2 architecture cases. Its XML report excludes the generated parser package and includes the handwritten lexer with executed lines. This check used `-Pdameng-coverage -DskipITs -Djacoco.skipCheck=true -Dtest=DamengAntlrGrammarTest` with fresh, separate coverage data and test report paths; it validates the report scope, not the 95% threshold.
 
-The migration uses the same selected database checks before and after the framework upgrade. After building the pinned core dependencies, run these serially from the repository root:
+The migration uses the same selected database checks before and after the framework upgrade. To reproduce the historical builds, check out the corresponding connector revision and build its pinned core dependencies. Run these commands serially from the repository root:
 
 ```sh
 ./mvnw clean process-sources verify -Passembly
