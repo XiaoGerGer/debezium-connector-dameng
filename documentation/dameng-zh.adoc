@@ -318,8 +318,8 @@ Oracle 模块的官方镜像配置来自统一镜像项目，本分支达梦的 
 [cols="2,3,5",options="header"]
 |===
 |层次 |当前值 |含义
-|Connector 项目版本 |`3.6.4-xingchuang-kafka2.0` |插件版本，不是 Broker 或客户端版本。
-|Maven Kafka 依赖 |`4.3.0` |编译及默认独立测试进程使用的依赖；项目版本改名不会改变它。
+|Connector 项目版本 |`0.1.0-alpha.2` |插件版本，不是 Broker 或客户端版本。
+|Maven Kafka 依赖 |`4.3.1` |编译及默认独立测试进程使用的依赖；项目版本改名不会改变它。
 |Kafka 2.0 部署镜像的 Worker |`3.9.1` |使用仍保留旧 Broker 协议的 Worker/client 运行插件；不是将 Broker 升到 3.9。
 |生产目标 Broker |`2.0` |需采用下述 history 预创建等要求，并验证目标安全配置、负载和恢复；Kafka 4.x 客户端不能直接作为此兼容方案。
 |===
@@ -331,7 +331,7 @@ Oracle 模块的官方镜像配置来自统一镜像项目，本分支达梦的 
 [source,shell]
 ----
 bash docker/build-custom-image.sh \
-  --plugin /path/to/debezium-connector-dameng-3.8.0-SNAPSHOT-kafka2-compatible-plugin.tar.gz \
+  --plugin /path/to/debezium-connector-dameng-0.1.0-alpha.2-kafka2-compatible-plugin.tar.gz \
   --image debezium-connect-dameng:custom \
   --output /path/to/debezium-connect-dameng-custom.tar.gz
 ----

@@ -15,6 +15,8 @@ ns = {"m": "http://maven.apache.org/POM/4.0.0"}
 pom = ET.parse(root / "pom.xml").getroot()
 artifact = pom.findtext("m:artifactId", namespaces=ns)
 version = pom.findtext("m:version", namespaces=ns)
+debezium_version = pom.findtext("m:parent/m:version", namespaces=ns)
+ddl_parser_jar = f"debezium-ddl-parser-{debezium_version}.jar"
 stem = f"{artifact}-{version}"
 arguments = argparse.ArgumentParser(description=__doc__)
 arguments.add_argument("--distribution-name", default=stem, help="Assembly filename before -plugin.zip / -plugin.tar.gz")
@@ -28,7 +30,7 @@ with zipfile.ZipFile(root / "target" / f"{distribution}-plugin.zip") as archive:
     jar_names = [Path(name).name for name in files if name.endswith(".jar")]
     assert any(name.startswith("DmJdbcDriver18-") for name in jar_names), "Missing JDBC driver"
     assert any(name.startswith("antlr4-runtime-") for name in jar_names), "Missing ANTLR runtime"
-    assert f"debezium-ddl-parser-{version}.jar" in jar_names, "Missing aligned public DDL parser"
+    assert ddl_parser_jar in jar_names, "Missing aligned public DDL parser"
     forbidden = ("connect-api-", "connect-runtime-", "kafka-clients-", "slf4j-api-")
     assert not any(name.startswith(forbidden) or name.endswith("-tests.jar") for name in jar_names), jar_names
     parser_owners = {name: [] for name in (
@@ -41,7 +43,7 @@ with zipfile.ZipFile(root / "target" / f"{distribution}-plugin.zip") as archive:
                 for parser_class, owners in parser_owners.items():
                     if parser_class in dependency.namelist():
                         owners.append(Path(name).name)
-    assert parser_owners["io/debezium/antlr/AntlrDdlParser.class"] == [f"debezium-ddl-parser-{version}.jar"], parser_owners
+    assert parser_owners["io/debezium/antlr/AntlrDdlParser.class"] == [ddl_parser_jar], parser_owners
     assert parser_owners["io/debezium/ddl/parser/dameng/generated/DamengSqlParser.class"] == [f"{stem}.jar"], parser_owners
     with zipfile.ZipFile(io.BytesIO(jar_bytes)) as jar:
         assert "io/debezium/ddl/parser/dameng/generated/DamengSqlParser.class" in jar.namelist()

@@ -19,7 +19,7 @@ The connector reads database metadata and snapshots over JDBC and mines archived
 It emits committed row changes with at-least-once delivery. Consumers must tolerate replay after a restart.
 One connector runs one task. The default snapshot mode is `no_data`; select `initial` to read existing rows.
 
-The standalone build and pinned upstream revision are documented in link:../README.md[README].
+The standalone build and its Debezium release are documented in link:../README.md[README].
 The link:dameng-zh.adoc[Chinese manual] retains the original operational detail and historical deployment examples.
 Historical results in link:../src/test/regression-history.adoc[regression history] are dated evidence, not validation of the current build.
 
@@ -887,7 +887,7 @@ Multiple workers improve scheduling availability but do not increase the single 
 [id="dameng-testing"]
 == Building and testing
 
-Use the standalone Maven wrapper and a build JDK compatible with the pinned parent. See link:../README.md[README] for bootstrap and package commands.
+Use the standalone Maven wrapper and JDK 21 or newer. See link:../README.md[README] for Maven coordinates and package commands.
 Run formatting before builds after Java changes. Database tests are opt-in; unit tests do not require a running database.
 Profiles distinguish routine DB tests, diagnostics, performance and packaged Kafka Connect tests; see link:../src/test/README.md[test instructions].
 The full compatibility matrices, SQL corpus applicability and performance properties are in link:../src/test/testing.adoc[testing notes].

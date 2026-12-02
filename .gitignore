@@ -1,5 +1,6 @@
 target/
 .superpowers/
+/docs/
 .idea/
 .vscode/
 *.iml
