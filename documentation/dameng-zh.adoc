@@ -309,7 +309,7 @@ SYSDBA 下某表或其他 schema 的系统用途表不一定被这一规则自�
 
 === 插件和运行时
 
-将 assembly 产出的插件归档解压到 Worker 的 `plugin.path` 独立目录，保留依赖和 `DmJdbcDriver18`，然后重启所有可能调度到该 Task 的 Worker。
+将 assembly 产出的插件归档解压到 Worker 的 `plugin.path` 独立目录，保留依赖和随包附带的达梦 JDBC 驱动，然后重启所有可能调度到该 Task 的 Worker。
 不要把打包时排除的 Kafka API JAR 随意塞回插件目录覆盖 Worker API。
 默认 Dockerfile 在 Apache Kafka 3.9.1 镜像中安装本分支插件、驱动、环境变量配置脚本及 JMX Exporter 1.4.0；默认产物为 Linux amd64 / Java 21，启动时默认启用 `9404/metrics`。
 镜像默认 JVM 堆参数为 `-Xms4G -Xmx4G`。可通过 `HEAP_OPTS` 或 `KAFKA_HEAP_OPTS` 覆盖；同时设置时 `HEAP_OPTS` 优先。
