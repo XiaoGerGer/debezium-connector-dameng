@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Copyright Debezium Authors.
+# Licensed under the Apache Software License, Version 2.0.
+set -euo pipefail
+
+docker_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_dir=$(cd -- "$docker_dir/.." && pwd)
+
+usage() {
+    cat <<'EOF'
+Usage: package-plugin-update.sh [--plugin FILE] [--output FILE]
+
+临时生成可带入内网的插件替换包，内含插件、校验文件和镜像替换脚本。
+默认在临时目录编译当前源码（含未提交修改），使用 assembly,kafka2-compatible，
+跳过普通单元测试和集成测试；需要 JAVA_HOME 指向项目要求的 JDK。
+原有 target 下的插件包不会被覆盖。本机打包不需要 Docker。
+
+  --plugin FILE   直接使用已有的 plugin.tar.gz，不调用 Maven/Java
+  --output FILE   替换包路径（默认 target/dameng-plugin-update-时间戳.tar.gz）
+  -h, --help      显示帮助
+
+内网解压后执行：
+  bash dameng-plugin-update/replace-image-plugin.sh 旧镜像:标签 新镜像:标签
+
+适用于本项目镜像中的 /opt/kafka/plugins/debezium-connector-dameng 目录。
+只构建新镜像，不修改正在运行的容器。插件版本需与原镜像的运行环境兼容。
+EOF
+}
+
+fail() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+plugin_archive=
+output="$repo_dir/target/dameng-plugin-update-$(date +%Y%m%d-%H%M%S).tar.gz"
+while (($#)); do
+    case "$1" in
+        --plugin|--output)
+            [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || fail "$1 requires a value"
+            case "$1" in
+                --plugin) plugin_archive=$2 ;;
+                --output) output=$2 ;;
+            esac
+            shift 2
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) fail "Unknown option: $1 (see --help)" ;;
+    esac
+done
+
+for command in tar sha256sum mktemp cp; do
+    command -v "$command" >/dev/null || fail "Required command not found: $command"
+done
+[[ "$output" == *.tar.gz ]] || fail "--output must end in .tar.gz"
+[[ "$output" == /* ]] || output="$PWD/$output"
+[[ ! -e "$output" && ! -L "$output" && ! -e "$output.sha256" && ! -L "$output.sha256" ]] \
+    || fail "Output already exists: $output or $output.sha256"
+if [[ -n "$plugin_archive" ]]; then
+    [[ "$plugin_archive" == /* ]] || plugin_archive="$PWD/$plugin_archive"
+    [[ -s "$plugin_archive" && -f "$plugin_archive" ]] || fail "Plugin archive not found: $plugin_archive"
+fi
+
+work_dir=$(mktemp -d)
+trap 'rm -rf -- "$work_dir"' EXIT
+bundle_dir="$work_dir/dameng-plugin-update"
+mkdir -p -- "$bundle_dir"
+
+if [[ -z "$plugin_archive" ]]; then
+    # Copy the working sources, including uncommitted edits, without reusing target/classes.
+    source_dir="$work_dir/source"
+    mkdir -p -- "$source_dir"
+    cp -a -- "$repo_dir/.mvn" "$repo_dir/mvnw" "$repo_dir/pom.xml" \
+        "$repo_dir/src" "$repo_dir/checkstyle-suppressions.xml" "$source_dir/"
+    shopt -s nullglob
+    notices=("$repo_dir"/README* "$repo_dir"/LICENSE* "$repo_dir"/COPYRIGHT* \
+        "$repo_dir"/CHANGELOG* "$repo_dir"/CONTRIBUTING*)
+    ((${#notices[@]} == 0)) || cp -a -- "${notices[@]}" "$source_dir/"
+    printf 'Building current working sources in %s\n' "$source_dir"
+    (
+        cd -- "$source_dir"
+        ./mvnw -B -ntp package -Passembly,kafka2-compatible -DskipTests -DskipITs \
+            -Ddameng.distribution.name=dameng-plugin-update
+    )
+    plugin_archive="$source_dir/target/dameng-plugin-update-plugin.tar.gz"
+fi
+
+# Only accept the flat dedicated plugin directory produced by this repository's assembly.
+tar -tzf "$plugin_archive" > "$work_dir/entries"
+connector_found=false
+while IFS= read -r entry; do
+    case "$entry" in
+        debezium-connector-dameng/|debezium-connector-dameng) continue ;;
+        debezium-connector-dameng/*)
+            name=${entry#debezium-connector-dameng/}
+            [[ -n "$name" && "$name" != */* && "$name" != . && "$name" != .. ]] \
+                || fail "Unexpected plugin entry: $entry"
+            case "$name" in
+                debezium-connector-dameng-*.jar) connector_found=true ;;
+            esac
+            ;;
+        *) fail "Unexpected plugin entry: $entry" ;;
+    esac
+done < "$work_dir/entries"
+[[ "$connector_found" == true ]] || fail "Dameng connector JAR is missing from the archive"
+tar -tvzf "$plugin_archive" > "$work_dir/types"
+while IFS= read -r entry; do
+    [[ "$entry" == -* || "$entry" == d* ]] || fail "Plugin archive must contain only files and directories"
+done < "$work_dir/types"
+cp -- "$plugin_archive" "$bundle_dir/plugin.tar.gz"
+
+cat > "$bundle_dir/Dockerfile" <<'EOF'
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG ORIGINAL_USER
+USER root
+COPY plugin.tar.gz /tmp/dameng-plugin-update.tar.gz
+RUN set -eu; \
+    plugin_dir=/opt/kafka/plugins/debezium-connector-dameng; \
+    test -d "$plugin_dir"; \
+    test ! -L "$plugin_dir"; \
+    plugin_owner=$(stat -c '%u:%g' "$plugin_dir"); \
+    rm -rf -- "$plugin_dir"; \
+    tar -xzf /tmp/dameng-plugin-update.tar.gz -C /opt/kafka/plugins; \
+    chown -R "$plugin_owner" "$plugin_dir"; \
+    chmod -R a+rX "$plugin_dir"; \
+    rm -f /tmp/dameng-plugin-update.tar.gz
+USER ${ORIGINAL_USER}
+EOF
+
+cat > "$bundle_dir/replace-image-plugin.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    printf 'Usage: %s OLD_IMAGE:TAG NEW_IMAGE:TAG\n' "$0"
+    exit 0
+fi
+[[ $# -eq 2 ]] || fail "Usage: $0 OLD_IMAGE:TAG NEW_IMAGE:TAG"
+old_image=$1
+new_image=$2
+[[ -n "$old_image" && "$old_image" != -* && -n "$new_image" && "$new_image" != -* ]] \
+    || fail "Specify an existing local image and a new image tag"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+sha256sum -c SHA256SUMS
+docker info >/dev/null || fail "Cannot connect to Docker"
+# Pin the local image ID and use the local classic builder for offline operation.
+base_id=$(docker image inspect --format '{{.Id}}' "$old_image") \
+    || fail "Base image must already exist locally: $old_image"
+if docker image inspect "$new_image" >/dev/null 2>&1; then
+    fail "New image tag already exists; choose another tag: $new_image"
+fi
+original_user=$(docker image inspect --format '{{.Config.User}}' "$base_id")
+original_user=${original_user:-root}
+[[ "$original_user" =~ ^[a-zA-Z0-9_.-]+(:[a-zA-Z0-9_.-]+)?$ ]] \
+    || fail "Unsupported image USER: $original_user"
+DOCKER_BUILDKIT=0 docker build --pull=false --network=none \
+    --build-arg "BASE_IMAGE=$base_id" --build-arg "ORIGINAL_USER=$original_user" \
+    -t "$new_image" .
+printf '\nImage ready: %s\n' "$new_image"
+printf '请将 Worker 容器切换到新镜像并重新创建，保留现有 offset。\n'
+printf '诊断包需开启 DEBUG；旧镜像支持 LOG_LEVEL 时可设置 LOG_LEVEL=DEBUG，详见 README.txt。\n'
+EOF
+chmod 0755 "$bundle_dir/replace-image-plugin.sh"
+
+cat > "$bundle_dir/README.txt" <<'EOF'
+达梦插件临时替换包
+
+1. 将外层 tar.gz 和同名 .sha256 文件复制到内网同一个目录。
+   sha256sum -c dameng-plugin-update-时间戳.tar.gz.sha256
+   tar -xzf dameng-plugin-update-时间戳.tar.gz
+2. 指定内网已有的旧镜像和一个尚未使用的新镜像标签：
+   bash dameng-plugin-update/replace-image-plugin.sh \
+     debezium-connect-dameng:当前标签 debezium-connect-dameng:rollback-debug
+3. 将部署配置中的镜像改为新标签，重新创建承载 Task 的 Connect Worker 容器。
+   保留现有 Connector 配置和 Kafka offset topic，不清空 offset。
+   诊断插件需要 DEBUG；仅当旧镜像的 run-connect.sh 已支持 LOG_LEVEL 时，
+   才能通过 LOG_LEVEL=DEBUG 开启。替换插件不会升级旧镜像的启动脚本。
+   若旧镜像不支持此变量，或已设置 KAFKA_LOG4J_OPTS，请在原日志配置中
+   将下面两个 logger 设为 DEBUG，或在每个 Worker 上调用 Connect 日志接口：
+   curl -X PUT -H 'Content-Type: application/json' -d '{"level":"DEBUG"}' \
+     http://localhost:8083/admin/loggers/io.debezium.connector.dameng.logminer.LogMinerTransactionBuffer
+   curl -X PUT -H 'Content-Type: application/json' -d '{"level":"DEBUG"}' \
+     http://localhost:8083/admin/loggers/io.debezium.connector.dameng.DamengStreamingChangeEventSource
+   请按实际部署调整 REST 地址和认证；此接口的日志等级设置在重启后失效。
+
+替换目录：/opt/kafka/plugins/debezium-connector-dameng（完整替换，包含依赖）。
+新镜像继承旧镜像的环境变量、ENTRYPOINT、CMD、工作目录和运行用户。
+内网无需 Maven、JDK 或联网；需要 Linux Docker Engine 及其本地经典构建器。
+旧镜像和运行中的容器不会被脚本修改；部署切换由你手动执行。
+如果容器把宿主机目录挂载到插件路径，挂载会遮住镜像文件，应更新实际挂载的插件。
+若需转移新镜像：docker save 新镜像:标签 | gzip > dameng-debug-image.tar.gz
+
+若本次包含回滚诊断日志，开启 DEBUG 后确认看到 Dameng mining range:，再查看
+Dameng rollback marker:、Dameng replay retained:、Dameng full rollback released:。
+这只是诊断构建，是否解决生产问题仍需现场验证。
+EOF
+(
+    cd -- "$bundle_dir"
+    sha256sum plugin.tar.gz Dockerfile replace-image-plugin.sh README.txt > SHA256SUMS
+)
+tar -czf "$work_dir/bundle.tar.gz" -C "$work_dir" dameng-plugin-update
+mkdir -p -- "$(dirname -- "$output")"
+cp -- "$work_dir/bundle.tar.gz" "$output"
+(
+    cd -- "$(dirname -- "$output")"
+    sha256sum -- "$(basename -- "$output")" > "$(basename -- "$output").sha256"
+)
+printf '\n替换包：%s\n校验文件：%s.sha256\n' "$output" "$output"
