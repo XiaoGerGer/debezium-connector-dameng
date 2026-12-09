@@ -44,13 +44,15 @@ import org.testcontainers.utility.MountableFile;
 import com.github.dockerjava.api.command.InspectContainerResponse;
 import com.github.dockerjava.api.model.ExposedPort;
 
+import io.debezium.config.Configuration;
+
 /** Runs an isolated KRaft broker and distributed Connect worker from the resolved Kafka runtime. */
 final class DamengKafkaConnectEnvironment implements AutoCloseable {
     static final String CONFIG_TOPIC = "dameng-connect-configs";
     static final String OFFSET_TOPIC = "dameng-connect-offsets";
     static final String STATUS_TOPIC = "dameng-connect-status";
     static final String DATABASE_USER = "SYSDBA";
-    static final String DATABASE_PASSWORD = "SYSDBA001";
+    static final String DATABASE_PASSWORD = "DmTest001";
 
     private static final String JAVA_IMAGE = System.getProperty("dameng.connect.java.image", "eclipse-temurin:21-jre");
     private static final String DATABASE_IMAGE = System.getProperty("dameng.image",
@@ -107,6 +109,8 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
                 .withImagePullPolicy(pullPolicy())
                 .withNetwork(network).withNetworkAliases("dameng")
                 .withLabel("io.debezium.dameng.connect-test", "database")
+                .withSharedMemorySize(1024L * 1024 * 1024)
+                .withEnv("BUFFER", "256")
                 .withEnv("MODE", "dmsingle")
                 .withEnv("SYSDBA_PWD", DATABASE_PASSWORD)
                 .withExposedPorts(5236)
@@ -133,6 +137,11 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
                     () -> assertThat(admin.describeCluster().nodes().get()).hasSize(brokerCount));
         }
         startWorker();
+    }
+
+    DamengConnection miningConnection() {
+        return new DamengConnection(Configuration.create().with("hosts", database.getHost() + ":" + databasePort)
+                .with("user", DATABASE_USER).with("password", DATABASE_PASSWORD).build());
     }
 
     Connection databaseConnection() throws SQLException {
@@ -315,7 +324,18 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
             statement.execute("ALTER DATABASE ADD ARCHIVELOG 'DEST=/opt/dmdbms/data/DAMENG/dbz_connect_archive, TYPE=LOCAL, FILE_SIZE=64, SPACE_LIMIT=1024'");
             statement.execute("ALTER DATABASE OPEN");
         }
-        database.getDockerClient().restartContainerCmd(database.getContainerId()).exec();
+        restartDatabase();
+    }
+
+    /** Kills the server with its sessions still open and reuses the same disposable data directory. */
+    void crashDatabase() throws Exception {
+        final var kill = database.execInContainer("sh", "-ec", "test \"$(pgrep -xc dmserver)\" = 1 && pkill -KILL -x dmserver");
+        assertThat(kill.getExitCode()).as(kill.getStderr()).isZero();
+        restartDatabase();
+    }
+
+    private void restartDatabase() {
+        database.getDockerClient().restartContainerCmd(database.getContainerId()).withTimeout(2).exec();
         final var inspect = database.getDockerClient().inspectContainerCmd(database.getContainerId()).exec();
         databasePort = Integer.parseInt(inspect.getNetworkSettings().getPorts().getBindings().get(ExposedPort.tcp(5236))[0].getHostPortSpec());
         Awaitility.await("DM is ready after CDC configuration").atMost(START_TIMEOUT).until(() -> {
