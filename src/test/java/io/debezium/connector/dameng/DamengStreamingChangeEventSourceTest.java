@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -241,6 +242,92 @@ class DamengStreamingChangeEventSourceTest {
         assertThat(delivered).singleElement().satisfies(value -> assertThat(value).containsEntry("change_lsn", 115L));
         assertThat(offset.getLsn()).isEqualTo(130);
         assertThat(offset.getOffset().get("snapshot_baseline_lsn")).isEqualTo(100L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "fixed", "archive_bytes" })
+    void shouldOnlyReadNewRowsWhileKeepingTheOldestTransactionRecoverable(String window) throws Exception {
+        config = new DamengConnectorConfig(config.getConfig().edit()
+                .with("log.mining.transaction.strategy", "incremental").with("log.mining.window.strategy", window).build());
+        final var recovery = new DamengRecoveryState(new DamengRecoveryState.Generation(42L, 2L), 500L, Set.of());
+        when(connection.readRecoveryState(any(), anyLong(), anyLong())).thenReturn(recovery);
+        createSource();
+        final var polls = new AtomicInteger();
+        doAnswer(call -> {
+            int poll = polls.incrementAndGet();
+            if (poll > 2) {
+                running.set(false);
+            }
+            return poll == 1 ? 500L : 600L;
+        }).when(connection).latestArchivedLsn();
+        final var longTx = new HashMap<>(dml(101, 100, 0, 1));
+        longTx.put("RS_ID", "12");
+        final var shortTx = new HashMap<>(dml(551, 550, 560, 2));
+        shortTx.put("RS_ID", "42");
+        final var history = List.of(
+                Map.<String, Object> of("SCN", 100L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 6),
+                longTx, shortTx, commit(560, 550, 2));
+        final List<Long> starts = new ArrayList<>();
+        doAnswer(call -> {
+            long start = call.getArgument(0);
+            long end = call.getArgument(1);
+            starts.add(start);
+            records(history.stream().filter(r -> (long) r.get("SCN") >= start && (long) r.get("SCN") <= end).toList());
+            return null;
+        }).when(connection).startLogMining(anyLong(), anyLong(), eq(false));
+
+        final var offset = new DamengOffsetContext(config, 100);
+        source.execute(context, new DamengPartition("dm"), offset);
+
+        assertThat(failure.get()).isNull();
+        assertThat(starts).containsExactly(100L, 501L);
+        assertThat(offset.getLsn()).isEqualTo(100L);
+        assertThat(delivered).singleElement().satisfies(record -> assertThat(record).containsEntry("change_lsn", 551L));
+        assertThat(metrics.getReconstructionSessions()).isZero();
+    }
+
+    @Test
+    void shouldDiscardTheUnpublishedWindowWhenDatabaseRestartsDuringMining() throws Exception {
+        config = new DamengConnectorConfig(config.getConfig().edit().with("log.mining.transaction.strategy", "incremental").build());
+        createSource();
+        final var recovery = new DamengRecoveryState(new DamengRecoveryState.Generation(42L, 2L), 150L, Set.of());
+        when(connection.readRecoveryState(any(), anyLong(), anyLong())).thenReturn(recovery);
+        doNothing().doThrow(new SQLException("database restarted", "08006")).when(connection).validateRecoveryGeneration(recovery);
+        final var data = new HashMap<>(dml(101, 100, 120, 1));
+        data.put("RS_ID", "12");
+        records(List.of(data, commit(120, 100, 1)));
+        final var offset = new DamengOffsetContext(config, 100);
+
+        source.execute(context, new DamengPartition("dm"), offset);
+
+        assertThat(failure.get()).isInstanceOf(SQLException.class);
+        assertThat(((SQLException) failure.get()).getSQLState()).isEqualTo("08006");
+        assertThat(delivered).isEmpty();
+        assertThat(offset.getLsn()).isEqualTo(100L);
+        verify(connection).endLogMining();
+    }
+
+    @Test
+    void shouldReleaseOnlyTheIdentifiedCrashVictimDuringReplay() throws Exception {
+        config = new DamengConnectorConfig(config.getConfig().edit().with("log.mining.transaction.strategy", "incremental").build());
+        createSource();
+        final var recovery = new DamengRecoveryState(new DamengRecoveryState.Generation(42L, 2L), 130L,
+                Set.of(new DamengRecoveryState.Key(1L, 100L)));
+        when(connection.readRecoveryState(any(), anyLong(), anyLong())).thenReturn(recovery);
+        final var abandoned = new HashMap<>(dml(101, 100, 0, 1));
+        abandoned.put("RS_ID", "7");
+        final var committed = new HashMap<>(dml(105, 104, 120, 2));
+        committed.put("RS_ID", "8");
+        records(List.of(Map.of("SCN", 100L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 6), abandoned, committed, commit(120, 104, 2)));
+        final var offset = new DamengOffsetContext(config, 100);
+
+        source.execute(context, new DamengPartition("dm"), offset);
+
+        assertThat(failure.get()).isNull();
+        assertThat(delivered).singleElement().satisfies(record -> assertThat(record)
+                .containsEntry("change_lsn", 105L).containsEntry("lsn", 100L));
+        assertThat(metrics.getOpenTransactions()).isZero();
+        assertThat(offset.getLsn()).isEqualTo(150L);
     }
 
     @Nested

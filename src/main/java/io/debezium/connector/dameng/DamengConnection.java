@@ -196,6 +196,86 @@ public class DamengConnection extends JdbcConnection {
         });
     }
 
+    /** Bind only a complete sample taken on one connection in a single database generation. */
+    DamengRecoveryState readRecoveryState(DamengOffsetContext offset, long memoryLimit, long transactionLimit) throws SQLException {
+        if (isStandbyMining() || DamengCompatibilityMode.parse(getIniParameter("COMPATIBLE_MODE")) != DamengCompatibilityMode.NATIVE) {
+            throw new ConnectException("Incremental Dameng mining requires standalone NORMAL capture and native COMPATIBLE_MODE=0");
+        }
+        final var session = connection();
+        final var before = readRecoveryGeneration();
+        // Leave headroom for the redo cache even if the recovery view fills the budget.
+        final long maxKeys = Math.min(transactionLimit, memoryLimit / 2 / DamengRecoveryState.BYTES_PER_KEY);
+        final var keys = prepareQueryAndMap("SELECT TRX_ID, BEGIN_LSN FROM V$RECV_ROLLBACK_TRX",
+                statement -> statement.setFetchSize(128), rs -> {
+                    final Set<DamengRecoveryState.Key> accepted = new HashSet<>();
+                    while (rs.next()) {
+                        if (accepted.size() >= maxKeys) {
+                            LOGGER.warn("Dameng startup {} rollback view exceeds its {}-key budget; remaining transactions will be recovered from redo",
+                                    before.startupCount(), maxKeys);
+                            break;
+                        }
+                        final long xid = rs.getLong(1);
+                        if (rs.wasNull() || xid == 0) {
+                            throw new SQLException("Invalid V$RECV_ROLLBACK_TRX.TRX_ID for Dameng startup " + before.startupCount());
+                        }
+                        final long start = rs.getLong(2);
+                        if (rs.wasNull() || start <= 0) {
+                            throw new SQLException("Invalid V$RECV_ROLLBACK_TRX.BEGIN_LSN for TRX_ID=" + xid);
+                        }
+                        accepted.add(new DamengRecoveryState.Key(xid, start));
+                    }
+                    return accepted;
+                });
+        final long upperLsn = currentLsn();
+        before.validateUnchanged(readRecoveryGeneration());
+        if (connection() != session) {
+            throw new SQLException("Dameng JDBC session changed while sampling startup rollback evidence; retry the sample", "08006");
+        }
+        offset.acceptRecoveryGeneration(before);
+        final var state = new DamengRecoveryState(before, upperLsn, keys);
+        LOGGER.info("Dameng startup rollback sample: startupCount={}, retainedKeys={}, upperLsn={}, reservedBytes={}",
+                before.startupCount(), keys.size(), upperLsn, state.reservedBytes());
+        return state;
+    }
+
+    void validateRecoveryGeneration(DamengRecoveryState recovery) throws SQLException {
+        recovery.generation().validateUnchanged(readRecoveryGeneration());
+    }
+
+    private DamengRecoveryState.Generation readRecoveryGeneration() throws SQLException {
+        // One result ties the local database generation to the global instance inventory.
+        // DSC_ROLE is non-null even on a one-member DSC. Multiple global rows identify a cluster.
+        return queryAndMap("SELECT R.DB_MAGIC, D.STARTUP_COUNT, I.MODE$, I.STATUS$, I.DSC_ROLE, D.LAST_STARTUP_TIME "
+                + "FROM V$RLOG R, V$DATABASE D, GV$INSTANCE I", rs -> {
+                    if (!rs.next()) {
+                        throw new SQLException("Missing Dameng startup information; waiting for an OPEN NORMAL instance", "08006");
+                    }
+                    final long magic = rs.getLong(1);
+                    if (rs.wasNull() || magic == 0) {
+                        throw new SQLException("Invalid V$RLOG.DB_MAGIC for Dameng incremental mining");
+                    }
+                    final long count = rs.getLong(2);
+                    if (rs.wasNull() || count <= 0) {
+                        throw new SQLException("Invalid V$DATABASE.STARTUP_COUNT for Dameng incremental mining");
+                    }
+                    if (!"NORMAL".equalsIgnoreCase(rs.getString(3))) {
+                        throw new ConnectException("Dameng incremental mining requires a standalone NORMAL database");
+                    }
+                    if (!"OPEN".equalsIgnoreCase(rs.getString(4))) {
+                        throw new SQLException("Dameng incremental mining requires an OPEN database", "08006");
+                    }
+                    if (rs.getTimestamp(6) == null) {
+                        throw new SQLException("Incomplete Dameng LAST_STARTUP_TIME; waiting for database recovery", "08006");
+                    }
+                    // rev328319 returns the four-character string "NULL" for standalone instances.
+                    final var dscRole = rs.getString(5);
+                    if ((dscRole != null && !"NULL".equals(dscRole)) || rs.next()) {
+                        throw new ConnectException("Dameng incremental mining requires a single-instance database outside DSC");
+                    }
+                    return new DamengRecoveryState.Generation(magic, count);
+                });
+    }
+
     public String getRealDatabaseName() throws SQLException {
         return queryAndMap("SELECT NAME FROM V$DATABASE", rs -> rs.next() ? rs.getString(1) : null);
     }

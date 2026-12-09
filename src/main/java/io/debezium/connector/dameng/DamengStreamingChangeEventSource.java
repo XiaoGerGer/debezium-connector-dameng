@@ -16,6 +16,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,9 +51,8 @@ import io.debezium.util.Clock;
 /**
  * Reads DM archive logs in commit order. The persisted LSN is a replay position,
  * separate from the commit LSN and statement ordinal of the last delivered event.
- * Discovery advances through new ranges. Retained transactions are reconstructed on each
- * advancing window so that historical rollback flags are reconsidered before delivery and
- * the replay position cannot advance past an unfinished transaction.
+ * The reread strategy reconstructs retained transactions before dispatch. Incremental mining
+ * retains provisional images and applies rollback markers as the scan advances.
  */
 public final class DamengStreamingChangeEventSource implements StreamingChangeEventSource<DamengPartition, DamengOffsetContext> {
     private static final Logger LOGGER = LoggerFactory.getLogger(DamengStreamingChangeEventSource.class);
@@ -104,29 +104,57 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
         physicalTables.clear();
         objectTables.clear();
         objectTablesVersion = Long.MIN_VALUE;
-        try (var buffer = new LogMinerTransactionBuffer(config.getLogMiningBufferMemoryBytes(), config.getLogMiningBufferMaxSqlBytes(),
-                config.getLogMiningBufferMaxTransactions(),
-                config.getLogMiningBufferType() == DamengConnectorConfig.LogMiningBufferType.HYBRID ? Path.of(config.getLogMiningBufferSpillPath()) : null,
-                config.getLogMiningBufferSpillMaxBytes(), offset.getTransactionBaselineLsn(), config.getLogMiningBufferType())) {
-            LOGGER.info("Dameng transaction buffer type={}, memoryLimit={} bytes", config.getLogMiningBufferType().getValue(), config.getLogMiningBufferMemoryBytes());
+        try {
             connection.validateLogMiningConfiguration();
             connection.validateCompatibilityEnvironment(offset);
             ddlParser = connection.createDdlParser();
+            final boolean incremental = config.getTransactionStrategy() == DamengConnectorConfig.TransactionStrategy.INCREMENTAL;
             if (connection.requiresDatabaseLineage()) {
+                if (incremental) {
+                    throw new IllegalStateException("Incremental Dameng transaction mining requires a standalone NORMAL database");
+                }
                 connection.validatePrimaryStandbyIdentity(offset);
             }
             else {
                 offset.validateDatabaseMagic(connection.databaseMagic());
             }
+            final var recovery = incremental
+                    ? connection.readRecoveryState(offset, config.getLogMiningBufferMemoryBytes(), config.getLogMiningBufferMaxTransactions())
+                    : null;
+            mine(context, partition, recovery);
+        }
+        catch (SQLException | RuntimeException e) {
+            if (e instanceof SQLException sql) {
+                LOGGER.error("Dameng LogMiner streaming failed (SQLState={}, errorCode={})", sql.getSQLState(), sql.getErrorCode(), e);
+            }
+            else {
+                LOGGER.error("Dameng LogMiner streaming failed: {}", e.getMessage(), e);
+            }
+            errorHandler.setProducerThrowable(e);
+        }
+    }
+
+    private void mine(ChangeEventSourceContext context, DamengPartition partition, DamengRecoveryState recovery) throws SQLException, InterruptedException {
+        final var bufferType = config.getLogMiningBufferType();
+        final long memoryLimit = config.getLogMiningBufferMemoryBytes() - (recovery == null ? 0 : recovery.reservedBytes());
+        final Path spillPath = bufferType == DamengConnectorConfig.LogMiningBufferType.HYBRID ? Path.of(config.getLogMiningBufferSpillPath()) : null;
+        try (var buffer = new LogMinerTransactionBuffer(memoryLimit, config.getLogMiningBufferMaxSqlBytes(), config.getLogMiningBufferMaxTransactions(),
+                spillPath, config.getLogMiningBufferSpillMaxBytes(), offset.getTransactionBaselineLsn(), bufferType, recovery != null)) {
+            if (recovery != null) {
+                buffer.setRecoveryFilter(recovery::skip);
+            }
+            LOGGER.info("Dameng transaction strategy={}, buffer type={}, available buffer memory={} bytes", config.getTransactionStrategy().getValue(),
+                    bufferType.getValue(), memoryLimit);
             long scannedThrough = offset.getLsn();
             boolean firstWindow = true;
+            long lastRetentionLog = System.nanoTime();
             final boolean archiveWindows = config.getMiningWindowStrategy() == DamengConnectorConfig.MiningWindowStrategy.ARCHIVE_BYTES;
             metrics.onMiningWindowConfigured(archiveWindows ? 0 : config.getLogMiningBatchSize(), archiveWindows ? config.getLogMiningWindowMaxBytes() : 0);
             LOGGER.info("Dameng forward mining window strategy={}, archiveByteBudget={}, configuredLsnSpan={}",
                     config.getMiningWindowStrategy().getValue(), config.getLogMiningWindowMaxBytes(), config.getLogMiningBatchSize());
             metrics.onWindowStarted(offset.getLsn(), scannedThrough, 0);
             while (context.isRunning()) {
-                validateBeforeMining();
+                validateBeforeMining(recovery);
                 final List<DamengConnection.ArchiveLogFile> archives = archiveWindows ? connection.readArchiveLogFiles() : List.of();
                 final long archived = archiveWindows ? archives.stream().mapToLong(DamengConnection.ArchiveLogFile::lastLsn).max().orElse(0L)
                         : connection.latestArchivedLsn();
@@ -153,7 +181,7 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 final long forwardStart = firstWindow ? replayLsn : scannedThrough + 1;
                 final long end = selectNextEnd(archiveWindows, archives, forwardStart, scannedThrough, available);
                 final long actualSpan = end - scannedThrough;
-                final boolean reconstructed = !firstWindow && buffer.openTransactions() > 0;
+                final boolean reconstructed = recovery == null && !firstWindow && buffer.openTransactions() > 0;
                 if (reconstructed) {
                     for (var transaction : buffer.openTransactionDetails()) {
                         LOGGER.debug("Dameng retained transaction xid={}, startLsn={}, replayLsn={}, pinsReplay={}, bufferedRecords={}",
@@ -183,7 +211,7 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 if (!context.isRunning()) {
                     return;
                 }
-                validateBeforeDispatch(end);
+                validateBeforeDispatch(end, recovery);
                 metrics.onWindowCompleted(replayLsn, end, System.nanoTime() - windowStarted);
                 final long dispatchStarted = System.nanoTime();
                 if (!dispatchCommittedTransactions(context, partition, buffer)) {
@@ -192,8 +220,16 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 final long dispatchNanos = System.nanoTime() - dispatchStarted;
                 // Individual events retain the old replay position for a restart in the
                 // middle of a transaction. Only a completed scan advances that position.
-                final long nextReplayLsn = buffer.completeWindow(end);
+                final long candidate = buffer.completeWindow(end);
+                final long nextReplayLsn = recovery == null ? candidate : recovery.safeReplayLsn(candidate, end);
                 LOGGER.debug("LSN_CAL_3  LSN_BEFORE={}, LSN_AFTER={}", offset.getLsn(), nextReplayLsn);
+                if (recovery != null && replayLsn == nextReplayLsn && nextReplayLsn < end
+                        && System.nanoTime() - lastRetentionLog >= TimeUnit.MINUTES.toNanos(1)) {
+                    buffer.openTransactionAt(nextReplayLsn).ifPresent(tx -> LOGGER.info(
+                            "Dameng transaction {} retains replay LSN {} (buffered records={}, scanned through={})",
+                            tx.id(), tx.startLsn(), tx.recordCount(), end));
+                    lastRetentionLog = System.nanoTime();
+                }
                 offset.setLsn(nextReplayLsn);
                 updateTransactionMetrics(buffer);
                 scannedThrough = end;
@@ -203,24 +239,18 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 metrics.onIterationCompleted(actualSpan, forwardNanos, reconstructionNanos, dispatchNanos);
             }
         }
-        catch (SQLException | RuntimeException e) {
-            if (e instanceof SQLException sql) {
-                LOGGER.error("Dameng LogMiner streaming failed (SQLState={}, errorCode={})", sql.getSQLState(), sql.getErrorCode(), e);
-            }
-            else {
-                LOGGER.error("Dameng LogMiner streaming failed: {}", e.getMessage(), e);
-            }
-            errorHandler.setProducerThrowable(e);
-        }
     }
 
-    private void validateBeforeMining() throws SQLException {
+    private void validateBeforeMining(DamengRecoveryState recovery) throws SQLException {
         connection.validateUnchangedCompatibility();
         if (connection.requiresDatabaseLineage()) {
             // Cached transactions may include an unacknowledged old-primary
             // tail. A changed source generation requires a fresh buffer.
             connection.validateUnchangedPrimary();
             connection.validatePrimaryStandbyIdentity(offset);
+        }
+        else if (recovery != null) {
+            connection.validateRecoveryGeneration(recovery);
         }
         else {
             connection.validateServerRole();
@@ -247,7 +277,10 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
         return scannedThrough + Math.min(available - scannedThrough, config.getLogMiningBatchSize());
     }
 
-    private void validateBeforeDispatch(long end) throws SQLException {
+    private void validateBeforeDispatch(long end, DamengRecoveryState recovery) throws SQLException {
+        if (recovery != null) {
+            connection.validateRecoveryGeneration(recovery);
+        }
         // A graceful switchover can demote a still-connected session.
         // Validate before publishing the window instead of mining a standby.
         connection.validateUnchangedPrimary();

@@ -17,6 +17,8 @@ artifact = pom.findtext("m:artifactId", namespaces=ns)
 version = pom.findtext("m:version", namespaces=ns)
 debezium_version = pom.findtext("m:parent/m:version", namespaces=ns)
 ddl_parser_jar = f"debezium-ddl-parser-{debezium_version}.jar"
+jdbc_driver_artifact = pom.findtext("m:dependencies/m:dependency[m:groupId='com.dameng']/m:artifactId", namespaces=ns)
+assert jdbc_driver_artifact, "Missing Dameng JDBC dependency in pom.xml"
 stem = f"{artifact}-{version}"
 arguments = argparse.ArgumentParser(description=__doc__)
 arguments.add_argument("--distribution-name", default=stem, help="Assembly filename before -plugin.zip / -plugin.tar.gz")
@@ -28,7 +30,7 @@ with zipfile.ZipFile(root / "target" / f"{distribution}-plugin.zip") as archive:
     jar_bytes = archive.read(f"{artifact}/{stem}.jar")
     assert jar_bytes == (root / "target" / f"{stem}.jar").read_bytes(), "Stale packaged connector"
     jar_names = [Path(name).name for name in files if name.endswith(".jar")]
-    assert any(name.startswith("DmJdbcDriver18-") for name in jar_names), "Missing JDBC driver"
+    assert any(name.startswith(f"{jdbc_driver_artifact}-") for name in jar_names), f"Missing JDBC driver: {jdbc_driver_artifact}"
     assert any(name.startswith("antlr4-runtime-") for name in jar_names), "Missing ANTLR runtime"
     assert ddl_parser_jar in jar_names, "Missing aligned public DDL parser"
     forbidden = ("connect-api-", "connect-runtime-", "kafka-clients-", "slf4j-api-")

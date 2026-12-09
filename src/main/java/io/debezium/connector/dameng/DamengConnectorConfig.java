@@ -99,6 +99,11 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
             .withValidation(Field::isPositiveInteger)
             .withDescription("Maximum forward LSN span in fixed window mode; unused in archive_bytes mode. "
                     + "Unfinished transactions remain in the memory/disk transaction cache across windows.");
+    public static final Field LOG_MINING_TRANSACTION_STRATEGY = Field.create("log.mining.transaction.strategy")
+            .withDisplayName("Log mining transaction strategy").withEnum(TransactionStrategy.class, TransactionStrategy.REREAD)
+            .withWidth(Width.MEDIUM).withImportance(Importance.HIGH)
+            .withDescription("Use reread to reconstruct open transactions, or incremental for forward-only windows with rollback markers "
+                    + "on a verified standalone native-mode DM source using local transactions.");
     public static final Field LOG_MINING_WINDOW_STRATEGY = Field.create("log.mining.window.strategy")
             .withDisplayName("Mining window strategy").withEnum(MiningWindowStrategy.class, MiningWindowStrategy.ARCHIVE_BYTES)
             .withWidth(Width.MEDIUM).withImportance(Importance.MEDIUM)
@@ -190,7 +195,7 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
                     RelationalDatabaseConnectorConfig.PASSWORD)
             .group(Field.Group.CONNECTOR_SNAPSHOT, SNAPSHOT_MODE, SNAPSHOT_LOCKING_MODE, SNAPSHOT_MAX_DURATION_MS)
             .group(Field.Group.CONNECTOR, CONNECTOR_ADAPTER, LOG_MINING_BATCH_SIZE,
-                    LOG_MINING_WINDOW_STRATEGY, LOG_MINING_WINDOW_MAX_BYTES,
+                    LOG_MINING_WINDOW_STRATEGY, LOG_MINING_WINDOW_MAX_BYTES, LOG_MINING_TRANSACTION_STRATEGY,
                     LOG_MINING_BUFFER_MAX_BYTES,
                     LOG_MINING_BUFFER_MAX_RECORDS, LOG_MINING_BUFFER_MAX_SQL_BYTES, LOG_MINING_BUFFER_MAX_TRANSACTIONS, LOG_MINING_BUFFER_TYPE,
                     LOG_MINING_BUFFER_MEMORY_BYTES,
@@ -273,6 +278,9 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
         if (getLogMiningWindowMaxBytes() <= 0) {
             throw new IllegalArgumentException("Dameng mining window byte budget must be positive");
         }
+        if (getTransactionStrategy() == TransactionStrategy.INCREMENTAL && isStandbyMiningEnabled()) {
+            throw new IllegalArgumentException("Dameng log.mining.transaction.strategy=incremental requires a standalone NORMAL database");
+        }
         getMiningWindowStrategy();
         getLogMiningBufferType();
         validateRemovedMiningWindowSettings(config, LOG_MINING_WINDOW_STRATEGY, (field, value, problem) -> {
@@ -345,6 +353,10 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
 
     public int getLogMiningBatchSize() {
         return logMiningBatchSize;
+    }
+
+    public TransactionStrategy getTransactionStrategy() {
+        return TransactionStrategy.parse(getConfig().getString(LOG_MINING_TRANSACTION_STRATEGY));
     }
 
     public MiningWindowStrategy getMiningWindowStrategy() {
@@ -650,6 +662,31 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
                 }
             }
             throw new IllegalArgumentException("Unknown Dameng log.mining.buffer.type: " + value + ". Use hybrid or memory.");
+        }
+    }
+
+    public enum TransactionStrategy implements EnumeratedValue {
+        REREAD("reread"),
+        INCREMENTAL("incremental");
+
+        private final String value;
+
+        TransactionStrategy(String value) {
+            this.value = value;
+        }
+
+        @Override
+        public String getValue() {
+            return value;
+        }
+
+        static TransactionStrategy parse(String value) {
+            for (var strategy : values()) {
+                if (strategy.value.equalsIgnoreCase(value)) {
+                    return strategy;
+                }
+            }
+            throw new IllegalArgumentException("Unknown Dameng log.mining.transaction.strategy: " + value + ". Use reread or incremental.");
         }
     }
 

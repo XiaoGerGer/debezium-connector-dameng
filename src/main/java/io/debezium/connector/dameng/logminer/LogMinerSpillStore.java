@@ -138,6 +138,55 @@ final class LogMinerSpillStore implements AutoCloseable {
         }
     }
 
+    record Survivors(Path file, long bytes, long rows, long maxFrameBytes, long maxRecordSetId) {
+    }
+
+    /** Return a replacement only when the marker actually removes rows. */
+    Survivors undo(Path original, long originalBytes, long rows, long maxFrameBytes, LogMinerTransactionBuffer.RollbackBoundary boundary) {
+        try (var reader = read(original, originalBytes, rows, maxFrameBytes)) {
+            LogMinerRow row;
+            do {
+                row = reader.next();
+                if (row == null) {
+                    return null;
+                }
+            } while (!boundary.undoes(row, LogMinerTransactionBuffer.recordSetId(row)));
+        }
+        // A partial undo must fit both complete files until the copy is closed and
+        // validated. A zero-match marker needs no scratch file or free disk space.
+        final var replacement = create();
+        long size = 0;
+        long count = 0;
+        long maxFrame = 0;
+        long maxId = -1;
+        try {
+            try (var reader = read(original, originalBytes, rows, maxFrameBytes)) {
+                for (var row = reader.next(); row != null; row = reader.next()) {
+                    final long id = LogMinerTransactionBuffer.recordSetId(row);
+                    if (!boundary.undoes(row, id)) {
+                        final long frame = append(replacement, row);
+                        size += frame;
+                        count++;
+                        maxFrame = Math.max(maxFrame, frame);
+                        maxId = Math.max(maxId, id);
+                    }
+                }
+            }
+            flush();
+            delete(original, originalBytes);
+            return new Survivors(replacement, size, count, maxFrame, maxId);
+        }
+        catch (RuntimeException e) {
+            try {
+                delete(replacement, size);
+            }
+            catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
+            throw e;
+        }
+    }
+
     void delete(Path file, long size) {
         if (file.equals(writing)) {
             flush();

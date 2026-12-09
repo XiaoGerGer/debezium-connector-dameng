@@ -25,6 +25,17 @@ import io.debezium.relational.TableId;
 
 class DamengConnectorConfigTest {
     @Test
+    void shouldDefaultTransactionStrategyToRereadAndRejectUnknownStrategies() {
+        final String property = "log.mining.transaction.strategy";
+        assertThat(DamengConnectorConfig.configDef().configKeys()).containsKey(property);
+        assertThat(DamengConnectorConfig.configDef().configKeys().get(property).defaultValue).isEqualTo("reread");
+        assertThatThrownBy(() -> new DamengConnectorConfig(configuration().with(property, "invalid").build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(property);
+        assertThatThrownBy(() -> new DamengConnectorConfig(configuration().with(property, "incremental")
+                .with("database.capture.role", "standby").build())).hasMessageContaining("standalone");
+    }
+
+    @Test
     void shouldRegisterMemoryTransactionBufferingByDefault() {
         assertThat(new DamengConnectorConfig(configuration().build()).getLogMiningBufferType()).isEqualTo(DamengConnectorConfig.LogMiningBufferType.MEMORY);
         assertThat(DamengConnectorConfig.configDef().configKeys()).containsKey("log.mining.buffer.type");

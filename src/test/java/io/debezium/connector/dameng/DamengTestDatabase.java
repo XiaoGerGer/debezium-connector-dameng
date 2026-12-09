@@ -33,7 +33,7 @@ import com.github.dockerjava.api.model.ExposedPort;
 final class DamengTestDatabase {
     private static final Logger LOGGER = LoggerFactory.getLogger(DamengTestDatabase.class);
     private static final String USER = System.getProperty("dameng.user", "SYSDBA");
-    private static final String PASSWORD = System.getProperty("dameng.password", "SYSDBA001");
+    private static final String PASSWORD = System.getProperty("dameng.password", System.getProperty("dameng.hostname") == null ? "DmTest001" : "SYSDBA001");
     private static final String SCHEMA = System.getProperty("dameng.schema", "SYSDBA");
     private static GenericContainer<?> container;
     private static String jdbcUrl;
@@ -76,6 +76,8 @@ final class DamengTestDatabase {
             if (hostname == null) {
                 container = new GenericContainer<>(DockerImageName.parse(System.getProperty("dameng.image",
                         "dameng:8.1.3.162-20240621-rev232765")))
+                        .withSharedMemorySize(1024L * 1024 * 1024)
+                        .withEnv("BUFFER", "256")
                         .withEnv("MODE", "dmsingle")
                         .withEnv("SYSDBA_PWD", PASSWORD)
                         .withEnv("CASE_SENSITIVE", Integer.toString(caseSensitive))

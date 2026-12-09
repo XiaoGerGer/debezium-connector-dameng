@@ -7,6 +7,7 @@ package io.debezium.connector.dameng;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigInteger;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -26,12 +27,16 @@ import java.util.UUID;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
  * Deployment regression for the packaged plugin in a real distributed Connect
@@ -51,6 +56,9 @@ class DamengKafkaConnectIT {
     private final String topic = prefix + ".SYSDBA." + table;
     private final String historyTopic = prefix + ".history";
     private final Map<String, ExpectedChange> knownEvents = new HashMap<>();
+    private final Map<String, EventPosition> deliveredPositions = new HashMap<>();
+    private final Map<EventPosition, String> deliveredChanges = new HashMap<>();
+    private int repeatedDeliveries;
     private long latestCommitLsn;
 
     @Test
@@ -76,18 +84,8 @@ class DamengKafkaConnectIT {
 
                 // Observe the stopped state before resuming, so the assertion
                 // cannot accidentally see the old RUNNING state of a pending restart.
-                final var stopped = request(environment, "PUT", "/connectors/" + connectorName + "/stop", "");
-                assertThat(stopped.statusCode()).isIn(202, 204);
-                Awaitility.await("connector and task stop").atMost(TIMEOUT).untilAsserted(() -> {
-                    final var response = request(environment, "GET", "/connectors/" + connectorName + "/status", null);
-                    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
-                    final var status = JSON.readTree(response.body());
-                    assertThat(status.path("connector").path("state").asText()).isEqualTo("STOPPED");
-                    assertThat(status.path("tasks").size()).isZero();
-                });
-                final var resumed = request(environment, "PUT", "/connectors/" + connectorName + "/resume", "");
-                assertThat(resumed.statusCode()).isIn(202, 204);
-                awaitRunning(environment);
+                stopTask(environment);
+                resumeTask(environment);
                 execute(database, "INSERT INTO " + qualifiedTable() + " VALUES(3,'after task restart')");
                 database.commit();
                 awaitChanges(consumer, false, change("c", 3, null, "after task restart"));
@@ -120,8 +118,9 @@ class DamengKafkaConnectIT {
         }
     }
 
-    @Test
-    void shouldRecoverEveryRowAfterWorkerKillDuringTransactionPublication() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = { "reread", "incremental" })
+    void shouldRecoverEveryRowAfterWorkerKillDuringTransactionPublication(String strategy) throws Exception {
         final int transactionRows = 3_000;
         final int allowedSends = 8;
         try (var environment = new DamengKafkaConnectEnvironment()) {
@@ -131,7 +130,7 @@ class DamengKafkaConnectIT {
                 execute(database, "CREATE TABLE " + qualifiedTable() + " (ID INT PRIMARY KEY, LABEL VARCHAR(100))");
                 execute(database, "INSERT INTO " + qualifiedTable() + " VALUES(1,'snapshot')");
                 database.commit();
-                registerConnector(environment);
+                registerConnector(environment, Map.of("log.mining.transaction.strategy", strategy));
                 awaitRunning(environment);
                 awaitChanges(consumer, true, change("r", 1, null, "snapshot"));
 
@@ -201,7 +200,291 @@ class DamengKafkaConnectIT {
                 awaitKafkaOffset(environment, latestCommitLsn);
                 assertOnlyKnownReplays(consumer);
                 awaitRunning(environment);
+                System.out.println("Partial worker delivery strategy=" + strategy + " recordsBeforeKill=" + publishedRows
+                        + " distinctStreamingEvents=" + deliveredPositions.size() + " repeatedDeliveries=" + repeatedDeliveries);
             }
+        }
+    }
+
+    @Test
+    void shouldResumeExistingKafkaOffsetsAcrossStrategyChanges() throws Exception {
+        try (var environment = new DamengKafkaConnectEnvironment()) {
+            environment.start();
+            try (var tx = environment.databaseConnection(); var control = environment.databaseConnection(); var consumer = consumer(environment, topic)) {
+                execute(control, "CREATE TABLE " + qualifiedTable() + " (ID INT PRIMARY KEY, LABEL VARCHAR(100))");
+                insert(control, 1, "snapshot");
+                control.commit();
+                registerConnector(environment);
+                awaitRunning(environment);
+                awaitChanges(consumer, true, change("r", 1, null, "snapshot"));
+                insert(tx, 10, "open during upgrade");
+                insert(control, 2, "default checkpoint");
+                control.commit();
+                awaitChanges(consumer, false, change("c", 2, null, "default checkpoint"));
+                final var legacy = awaitKafkaOffset(environment, latestCommitLsn);
+                assertThat(legacy.has("startup_count")).isFalse();
+                stopTask(environment);
+                tx.commit();
+                changeStoppedStrategy(environment, "incremental");
+                resumeTask(environment);
+                awaitChanges(consumer, false, change("c", 10, null, "open during upgrade"));
+                final var upgraded = awaitKafkaOffset(environment, latestCommitLsn);
+                assertThat(upgraded.path("startup_count").asLong()).isEqualTo(scalar(control, "SELECT STARTUP_COUNT FROM V$DATABASE"));
+                insert(tx, 11, "open during fallback");
+                insert(control, 3, "incremental checkpoint");
+                control.commit();
+                awaitChanges(consumer, false, change("c", 3, null, "incremental checkpoint"));
+                awaitKafkaOffset(environment, latestCommitLsn);
+                stopTask(environment);
+                tx.commit();
+                changeStoppedStrategy(environment, "reread");
+                resumeTask(environment);
+                awaitChanges(consumer, false, change("c", 11, null, "open during fallback"));
+                awaitKafkaOffset(environment, latestCommitLsn);
+                assertOnlyKnownReplays(consumer);
+            }
+        }
+    }
+
+    private void changeStoppedStrategy(DamengKafkaConnectEnvironment environment, String strategy) throws Exception {
+        final String path = "/connectors/" + connectorName + "/config";
+        final var existing = request(environment, "GET", path, null);
+        assertThat(existing.statusCode()).isEqualTo(200);
+        final var config = (ObjectNode) JSON.readTree(existing.body());
+        config.put("log.mining.transaction.strategy", strategy);
+        final var changed = request(environment, "PUT", path, config.toString());
+        assertThat(changed.statusCode()).as(changed.body()).isEqualTo(200);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void shouldRecoverUsingOnlyRollbackEvidenceFromCurrentDatabaseStartup(boolean missFirstRecovery) throws Exception {
+        try (var environment = new DamengKafkaConnectEnvironment()) {
+            environment.start();
+            try (var consumer = consumer(environment, topic)) {
+                final long lostXid;
+                final long lostStart;
+                final long firstStartup;
+                try (var a = environment.databaseConnection(); var b = environment.databaseConnection(); var control = environment.databaseConnection()) {
+                    execute(control, "CREATE TABLE " + qualifiedTable() + " (ID INT PRIMARY KEY, LABEL VARCHAR(100))");
+                    insert(control, 1, "snapshot");
+                    control.commit();
+                    registerConnector(environment, Map.of("log.mining.transaction.strategy", "incremental", "log.mining.window.strategy", "fixed",
+                            "log.mining.batch.size", "24"));
+                    awaitRunning(environment);
+                    awaitChanges(consumer, true, change("r", 1, null, "snapshot"));
+
+                    firstStartup = scalar(control, "SELECT STARTUP_COUNT FROM V$DATABASE");
+                    final long beforeA = scalar(control, "SELECT CUR_LSN FROM V$RLOG");
+                    insert(a, 10, "offline commit");
+                    insert(b, 20, "lost on crash");
+                    final String ownTransaction = " FROM V$TRX WHERE ID=(SELECT TRX_ID FROM V$SESSIONS WHERE SESS_ID=SESSID())";
+                    lostXid = scalar(b, "SELECT ID" + ownTransaction);
+                    final long xidA = scalar(a, "SELECT ID" + ownTransaction);
+                    insert(control, 2, "before stop");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 2, null, "before stop"));
+                    final var durable = awaitKafkaOffset(environment, latestCommitLsn);
+                    final Map<Long, Long> starts = trueStarts(environment, beforeA, latestCommitLsn);
+                    assertThat(starts).containsKeys(xidA, lostXid);
+                    lostStart = starts.get(lostXid);
+                    assertThat(durable.path("lsn").asLong()).isLessThanOrEqualTo(starts.get(xidA));
+                    assertThat(durable.path("startup_count").asLong()).isEqualTo(firstStartup);
+
+                    stopTask(environment);
+                    a.commit();
+                    environment.crashDatabase();
+                }
+                final var exactEvidence = "SELECT COUNT(*) FROM V$RECV_ROLLBACK_TRX WHERE TRX_ID=" + lostXid + " AND BEGIN_LSN=" + lostStart;
+                try (var inspected = environment.databaseConnection()) {
+                    assertThat(scalar(inspected, exactEvidence)).as("DM startup rollback identifies B by XID and true START").isEqualTo(1);
+                }
+                if (missFirstRecovery) {
+                    environment.crashDatabase();
+                }
+                try (var c = environment.databaseConnection(); var control = environment.databaseConnection()) {
+                    final long currentStartup = scalar(control, "SELECT STARTUP_COUNT FROM V$DATABASE");
+                    assertThat(currentStartup).isEqualTo(firstStartup + (missFirstRecovery ? 2 : 1));
+                    assertThat(scalar(control, exactEvidence)).isEqualTo(missFirstRecovery ? 0 : 1);
+                    assertThat(scalar(control, "SELECT COUNT(*) FROM " + qualifiedTable() + " WHERE ID=20")).isZero();
+                    // C begins before sampling U. It must survive while A's offline commit is dispatched.
+                    insert(c, 30, "active across task restart");
+                    insert(control, 3, "after crash");
+                    control.commit();
+                    resumeTask(environment);
+                    awaitChanges(consumer, false, change("c", 10, null, "offline commit"), change("c", 3, null, "after crash"));
+                    // This commit is strictly after the startup sample U. Keep C open while the worker catches up.
+                    insert(control, 5, "past sampled upper");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 5, null, "past sampled upper"));
+                    awaitFreshHeartbeat(environment);
+                    stopTask(environment);
+                    final var protectedOffset = latestStoppedOffset(environment, latestCommitLsn);
+                    assertThat(protectedOffset.path("lsn").asLong()).as("last offset after heartbeats and task shutdown must still include B's START")
+                            .isLessThanOrEqualTo(lostStart);
+                    assertThat(protectedOffset.path("startup_count").asLong()).isEqualTo(currentStartup);
+
+                    resumeTask(environment);
+                    // RUNNING can precede the new task's sample. A delivered commit proves it actually started mining.
+                    insert(control, 6, "new task is streaming");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 6, null, "new task is streaming"));
+                    final long afterSecondSample = scalar(control, "SELECT CUR_LSN FROM V$RLOG");
+                    c.commit();
+                    insert(control, 4, "after second task");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 30, null, "active across task restart"), change("c", 4, null, "after second task"));
+                    awaitFreshHeartbeat(environment);
+                    stopTask(environment);
+                    final long finalLsn = latestStoppedOffset(environment, latestCommitLsn).path("lsn").asLong();
+                    if (missFirstRecovery) {
+                        assertThat(finalLsn).as("the second startup erased evidence for B; its START must remain replayable").isLessThanOrEqualTo(lostStart);
+                    }
+                    else {
+                        assertThat(finalLsn).as("the matched B releases after reading strictly beyond the new task's U").isGreaterThan(afterSecondSample);
+                    }
+                    assertOnlyKnownReplays(consumer);
+                }
+            }
+        }
+    }
+
+    @Test
+    void shouldReconnectRunningTaskAfterDirtyDatabaseRestart() throws Exception {
+        try (var environment = new DamengKafkaConnectEnvironment()) {
+            environment.start();
+            try (var consumer = consumer(environment, topic)) {
+                final long startup;
+                final long xid;
+                final long start;
+                try (var lost = environment.databaseConnection(); var control = environment.databaseConnection()) {
+                    execute(control, "CREATE TABLE " + qualifiedTable() + " (ID INT PRIMARY KEY, LABEL VARCHAR(100))");
+                    insert(control, 1, "snapshot");
+                    control.commit();
+                    registerConnector(environment, Map.of("log.mining.transaction.strategy", "incremental",
+                            "errors.max.retries", "50", "retriable.restart.connector.wait.ms", "250",
+                            "database.socket.timeout.ms", "3000", "log.mining.window.strategy", "fixed", "log.mining.batch.size", "64"));
+                    awaitRunning(environment);
+                    awaitChanges(consumer, true, change("r", 1, null, "snapshot"));
+                    startup = scalar(control, "SELECT STARTUP_COUNT FROM V$DATABASE");
+                    final long before = scalar(control, "SELECT CUR_LSN FROM V$RLOG");
+                    insert(lost, 20, "lost during active streaming");
+                    xid = scalar(lost, "SELECT TRX_ID FROM V$SESSIONS WHERE SESS_ID=SESSID()");
+                    insert(control, 2, "durable before crash");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 2, null, "durable before crash"));
+                    final var durable = awaitKafkaOffset(environment, latestCommitLsn);
+                    start = trueStarts(environment, before, latestCommitLsn).get(xid);
+                    assertThat(durable.path("lsn").asLong()).isLessThanOrEqualTo(start);
+                    // The task and worker remain RUNNING when the origin is killed.
+                    environment.crashDatabase();
+                }
+                try (var control = environment.databaseConnection()) {
+                    assertThat(scalar(control, "SELECT STARTUP_COUNT FROM V$DATABASE")).isEqualTo(startup + 1);
+                    assertThat(scalar(control, "SELECT COUNT(*) FROM V$RECV_ROLLBACK_TRX WHERE TRX_ID=" + xid + " AND BEGIN_LSN=" + start)).isEqualTo(1);
+                    assertThat(scalar(control, "SELECT COUNT(*) FROM " + qualifiedTable() + " WHERE ID=20")).isZero();
+                    insert(control, 3, "after live reconnect");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 3, null, "after live reconnect"));
+                    final long afterSample = scalar(control, "SELECT CUR_LSN FROM V$RLOG");
+                    insert(control, 4, "past live reconnect");
+                    control.commit();
+                    awaitChanges(consumer, false, change("c", 4, null, "past live reconnect"));
+                    awaitFreshHeartbeat(environment);
+                    stopTask(environment);
+                    final var latest = latestStoppedOffset(environment, latestCommitLsn);
+                    assertThat(latest.path("startup_count").asLong()).isEqualTo(startup + 1);
+                    assertThat(latest.path("lsn").asLong()).isGreaterThan(afterSample);
+                    assertOnlyKnownReplays(consumer);
+                }
+            }
+        }
+    }
+
+    @Test
+    void shouldDeliverOnlySurvivingOperationsAcrossIncrementalWindows() throws Exception {
+        try (var environment = new DamengKafkaConnectEnvironment()) {
+            environment.start();
+            try (var a = environment.databaseConnection();
+                    var b = environment.databaseConnection();
+                    var control = environment.databaseConnection();
+                    var consumer = consumer(environment, topic)) {
+                execute(control, "CREATE TABLE " + qualifiedTable() + " (ID INT PRIMARY KEY, LABEL VARCHAR(100))");
+                insert(control, 1, "snapshot");
+                control.commit();
+                registerConnector(environment, Map.of("log.mining.transaction.strategy", "incremental", "log.mining.window.strategy", "fixed",
+                        "log.mining.batch.size", "64", "log.mining.buffer.type", "hybrid", "log.mining.buffer.memory.bytes", "16384"));
+                awaitRunning(environment);
+                awaitChanges(consumer, true, change("r", 1, null, "snapshot"));
+
+                insert(a, 10, "initial");
+                execute(a, "UPDATE " + qualifiedTable() + " SET LABEL='keep update' WHERE ID=10");
+                final var point = a.setSavepoint("BEFORE_DISCARDS");
+                for (int id = 100; id < 200; id++) {
+                    insert(a, id, "discard on rollback");
+                }
+                execute(a, "UPDATE " + qualifiedTable() + " SET LABEL='discard same key' WHERE ID=10");
+                insert(b, 20, "full rollback");
+                insert(control, 2, "before rollback");
+                control.commit();
+                // Seeing this short transaction at Kafka proves the earlier operations were already mined.
+                awaitChanges(consumer, false, change("c", 2, null, "before rollback"));
+                a.rollback(point);
+                b.rollback();
+                insert(control, 3, "after rollbacks");
+                control.commit();
+                awaitChanges(consumer, false, change("c", 3, null, "after rollbacks"));
+                execute(a, "UPDATE " + qualifiedTable() + " SET LABEL='final' WHERE ID=10");
+                a.commit();
+
+                final var expected = List.of(change("c", 10, null, "initial"), change("u", 10, "initial", "keep update"), change("u", 10, "keep update", "final"));
+                expected.forEach(change -> knownEvents.put(change.signature(), change));
+                final List<String> actual = new ArrayList<>();
+                final long deadline = System.nanoTime() + TIMEOUT.toNanos();
+                while (actual.size() < expected.size() && System.nanoTime() < deadline) {
+                    for (var record : consumer.poll(Duration.ofMillis(200))) {
+                        actual.add(assertChange(record, false));
+                    }
+                }
+                assertThat(actual).containsExactlyElementsOf(expected.stream().map(ExpectedChange::signature).toList());
+                assertThat(scalar(control, "SELECT COUNT(*) FROM " + qualifiedTable())).isEqualTo(4);
+                assertThat(scalar(control, "SELECT COUNT(*) FROM " + qualifiedTable() + " WHERE ID=10 AND LABEL='final'")).isEqualTo(1);
+                awaitKafkaOffset(environment, latestCommitLsn);
+                assertOnlyKnownReplays(consumer);
+            }
+        }
+    }
+
+    private void insert(Connection writer, int id, String label) throws Exception {
+        try (var insert = writer.prepareStatement("INSERT INTO " + qualifiedTable() + " VALUES(?,?)")) {
+            insert.setInt(1, id);
+            insert.setString(2, label);
+            assertThat(insert.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    private Map<Long, Long> trueStarts(DamengKafkaConnectEnvironment environment, long start, long end) throws Exception {
+        try (var miner = environment.miningConnection()) {
+            miner.startLogMining(start, end, false);
+            try {
+                return miner.queryAndMap("SELECT XID, SCN FROM V$LOGMNR_CONTENTS WHERE OPERATION_CODE=6 AND SCN BETWEEN " + start + " AND " + end, rows -> {
+                    final Map<Long, Long> result = new HashMap<>();
+                    while (rows.next()) {
+                        result.put(new BigInteger(1, rows.getBytes(1)).longValueExact(), rows.getLong(2));
+                    }
+                    return result;
+                });
+            }
+            finally {
+                miner.endLogMining();
+            }
+        }
+    }
+
+    private static long scalar(Connection connection, String query) throws Exception {
+        try (var statement = connection.createStatement(); var rows = statement.executeQuery(query)) {
+            assertThat(rows.next()).as(query).isTrue();
+            return rows.getLong(1);
         }
     }
 
@@ -387,6 +670,24 @@ class DamengKafkaConnectIT {
         assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
     }
 
+    private void stopTask(DamengKafkaConnectEnvironment environment) throws Exception {
+        final var stopped = request(environment, "PUT", "/connectors/" + connectorName + "/stop", "");
+        assertThat(stopped.statusCode()).isIn(202, 204);
+        Awaitility.await("connector and task stop").atMost(TIMEOUT).untilAsserted(() -> {
+            final var response = request(environment, "GET", "/connectors/" + connectorName + "/status", null);
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+            final var status = JSON.readTree(response.body());
+            assertThat(status.path("connector").path("state").asText()).isEqualTo("STOPPED");
+            assertThat(status.path("tasks").size()).isZero();
+        });
+    }
+
+    private void resumeTask(DamengKafkaConnectEnvironment environment) throws Exception {
+        final var resumed = request(environment, "PUT", "/connectors/" + connectorName + "/resume", "");
+        assertThat(resumed.statusCode()).isIn(202, 204);
+        awaitRunning(environment);
+    }
+
     private void awaitRunning(DamengKafkaConnectEnvironment environment) {
         Awaitility.await("connector and task are RUNNING").atMost(TIMEOUT).pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
             final var response = request(environment, "GET", "/connectors/" + connectorName + "/status", null);
@@ -413,7 +714,43 @@ class DamengKafkaConnectIT {
         }
     }
 
-    private void awaitKafkaOffset(DamengKafkaConnectEnvironment environment, long commitLsn) throws Exception {
+    private void awaitFreshHeartbeat(DamengKafkaConnectEnvironment environment) {
+        final var partition = new TopicPartition("__debezium-heartbeat." + prefix, 0);
+        try (var consumer = consumer(environment, partition.topic())) {
+            consumer.unsubscribe();
+            consumer.assign(List.of(partition));
+            consumer.seek(partition, consumer.endOffsets(List.of(partition)).get(partition));
+            Awaitility.await("heartbeat emitted after the downstream witness").atMost(TIMEOUT)
+                    .until(() -> !consumer.poll(Duration.ofMillis(200)).isEmpty());
+        }
+    }
+
+    private JsonNode latestStoppedOffset(DamengKafkaConnectEnvironment environment, long commitLsn) throws Exception {
+        final var topic = DamengKafkaConnectEnvironment.OFFSET_TOPIC;
+        final var partition = new TopicPartition(topic, 0);
+        try (var consumer = consumer(environment, topic)) {
+            consumer.unsubscribe();
+            consumer.assign(List.of(partition));
+            consumer.seekToBeginning(List.of(partition));
+            final long end = consumer.endOffsets(List.of(partition)).get(partition);
+            final long deadline = System.nanoTime() + TIMEOUT.toNanos();
+            JsonNode latest = null;
+            while (consumer.position(partition) < end && System.nanoTime() < deadline) {
+                for (var record : consumer.poll(Duration.ofMillis(200))) {
+                    final var key = JSON.readTree(record.key());
+                    if (record.offset() < end && connectorName.equals(key.path(0).asText()) && prefix.equals(key.path(1).path("server").asText())) {
+                        latest = record.value() == null ? null : JSON.readTree(record.value());
+                    }
+                }
+            }
+            assertThat(consumer.position(partition)).as("drained the full stopped offset topic").isGreaterThanOrEqualTo(end);
+            assertThat(latest).isNotNull();
+            assertThat(latest.path("commit_lsn").asLong()).isGreaterThanOrEqualTo(commitLsn);
+            return latest;
+        }
+    }
+
+    private JsonNode awaitKafkaOffset(DamengKafkaConnectEnvironment environment, long commitLsn) throws Exception {
         assertThat(commitLsn).isPositive();
         try (var consumer = consumer(environment, DamengKafkaConnectEnvironment.OFFSET_TOPIC)) {
             final long deadline = System.nanoTime() + TIMEOUT.toNanos();
@@ -424,7 +761,7 @@ class DamengKafkaConnectIT {
                         if (offset.path("commit_lsn").asLong() >= commitLsn) {
                             assertThat(offset.path("lsn").asLong()).isPositive();
                             assertThat(offset.path("database_magic").asLong()).isNotZero();
-                            return;
+                            return offset;
                         }
                     }
                 }
@@ -466,7 +803,18 @@ class DamengKafkaConnectIT {
         assertThat(value.path("source").path("connector").asText()).isEqualTo("dameng");
         assertThat(value.path("source").path("schema").asText()).isEqualTo("SYSDBA");
         assertThat(value.path("source").path("table").asText()).isEqualTo(table);
-        latestCommitLsn = Math.max(latestCommitLsn, value.path("source").path("commit_lsn").asLong());
+        final var source = value.path("source");
+        latestCommitLsn = Math.max(latestCommitLsn, source.path("commit_lsn").asLong());
+        if (!operation.equals("r")) {
+            final var position = new EventPosition(source.get("transaction_id").textValue(), source.get("commit_lsn").longValue(),
+                    source.get("change_lsn").longValue(), source.get("event_serial_no").longValue());
+            final var previous = deliveredPositions.putIfAbsent(signature, position);
+            if (previous != null) {
+                assertThat(position).as("a replay of the same change retains its identity").isEqualTo(previous);
+                repeatedDeliveries++;
+            }
+            assertThat(deliveredChanges.computeIfAbsent(position, ignored -> signature)).as("each position identifies a single change").isEqualTo(signature);
+        }
         return signature;
     }
 
@@ -524,6 +872,9 @@ class DamengKafkaConnectIT {
         try (var statement = connection.createStatement()) {
             statement.execute(sql);
         }
+    }
+
+    private record EventPosition(String xid, long commitLsn, long changeLsn, long serial) {
     }
 
     private record ExpectedChange(String operation, int id, String beforeLabel, String afterLabel, String beforeExtra, String afterExtra) {

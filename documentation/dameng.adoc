@@ -52,7 +52,7 @@ Parallel initial snapshots, blocking snapshots, custom snapshotters, manual tran
 [id="dameng-database-version-matrix"]
 === Database builds and driver
 
-The project uses `com.dameng:DmJdbcDriver18:8.1.3.140`.
+The project uses the Dameng JDBC driver declared in link:../pom.xml[`pom.xml`].
 The following builds appear in historical regression records; this is not a claim that every type and topology passed on every build.
 
 [cols="2,4,4",options="header"]
@@ -330,10 +330,31 @@ File sizes include preallocation and previously scanned portions. One file, shar
 The connector processes the available tail without waiting to fill a budget. Missing/nonpositive file lengths, gaps, mixed sources and invalid overlaps stop capture.
 The alternative `fixed` strategy advances by `log.mining.batch.size` LSN units.
 
-Unfinished transactions pin the oldest safe replay position.
-Whenever safe archive progress advances and transactions remain from the previous window, the connector proactively rereads from that position through the new upper bound, replacing the provisional cache before reading and excluding rolled-back operations before publication in commit order.
-The upper bound is selected from forward scan progress independently of the reread position. The new-archive budget does not truncate historical reads; without new progress the connector waits. Long transactions increase repeated mining work.
-SAVEPOINT outcomes are supported. Spill files do not eliminate the need for old archives.
+Unfinished transactions pin the oldest safe replay position, stored as `lsn` in the Connect source offset.
+For example, if a transaction started at LSN 100 and a successful window ended at 500, an interrupted task rebuilds its cache by reading from 100 inclusive.
+Keep the archives covering the persisted offset even when the live scan has advanced.
+
+The default `log.mining.transaction.strategy=reread` reconstructs unfinished transactions by mining from the safe position through the next window end.
+Use `log.mining.transaction.strategy=incremental` on a verified standalone OPEN/NORMAL source with ordinary local transactions and native compatibility mode.
+In the example above, the running task keeps its provisional changes and starts its next window at 501.
+A savepoint rollback removes changes from the same transaction whose SCN is earlier and whose unsigned 32-bit RS_ID exceeds the marker's RS_ID.
+The full rollback marker discards the transaction. A commit delivers the remaining changes in order.
+Both memory and hybrid buffering support this strategy. A partial rollback affecting spilled rows can require rewriting that transaction's spill file.
+The spill quota must accommodate the old file and its surviving rows during the rewrite.
+
+Incremental mining reads the current startup rollback list each time a task starts.
+Grant the capture user read access to the startup and mining views, including `V$DATABASE`, `GV$INSTANCE`, `V$INSTANCE`, `V$RLOG` and `V$RECV_ROLLBACK_TRX`.
+The task checks database identity and startup count before mining and before dispatch.
+If the same database restarts, the task uses the configured retry policy to resume at its persisted offset.
+Only a real LogMiner START whose XID and SCN match TRX_ID and BEGIN_LSN in the startup rollback view identifies a crash victim.
+When a further restart removes evidence, unmatched transactions continue to hold the safe position while other commits can still be delivered.
+Compare `OldestReplayLsn` with `ScannedUpperLsn` to distinguish a retained transaction from a stalled scan.
+
+Before enabling incremental mining, compare `SELECT ID_CODE;` with the tested DM build `03134284194-20260521-328319-20108` and validate the workload on that build.
+The validated rollback workload uses ordinary INSERT, UPDATE and DELETE, `RLOG_APPEND_LOGIC=2` and `COMPATIBLE_MODE=0`.
+Use the default strategy on XA, clustered, or primary/standby sources.
+Incremental mining stops before dispatch if it encounters an unverified operation such as batch UPDATE or LOB data, or needs to resolve rollback of DDL.
+To return to `reread`, restart the same connector with the updated configuration and retain its source offsets, schema history and continuous archive chain.
 
 The transaction cache defaults to 64 MiB of estimated memory, one million retained transaction metadata entries, 1 GiB of per-run spill files and 16 MiB of UTF-16 payload per SQL_REDO statement.
 The default `log.mining.buffer.type=memory` keeps transaction images entirely in memory and avoids temporary files.
@@ -570,6 +591,7 @@ Byte budgets are bytes; time units follow each option's name.
 |snapshot.fetch.size |Effective 2000 |JDBC fetch hint; not a driver memory guarantee.
 |snapshot.delay.ms / streaming.delay.ms |0 / 0 |Framework phase delays.
 |query.fetch.size |2000 |LogMiner fetch hint; not a transaction/window size.
+|log.mining.transaction.strategy |reread |reread reconstructs unfinished transactions in each advancing window. incremental reads forward and reconciles ordinary local transactions on a verified standalone source.
 |log.mining.window.strategy |archive_bytes |archive_bytes or fixed.
 |log.mining.window.max.bytes |67108864 |Soft whole-file forward budget for archive_bytes.
 |log.mining.batch.size |1000 |LSN span for fixed mode only.
