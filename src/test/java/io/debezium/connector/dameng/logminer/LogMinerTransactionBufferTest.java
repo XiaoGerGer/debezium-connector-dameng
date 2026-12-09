@@ -29,6 +29,260 @@ class LogMinerTransactionBufferTest {
     @TempDir
     Path directory;
 
+    private LogMinerTransactionBuffer incremental(LogMiningBufferType type) {
+        return new LogMinerTransactionBuffer(type == LogMiningBufferType.MEMORY ? 65536 : 800,
+                65536, 10, directory, 1_000_000, 0, type, true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldUndoOnlyEarlierRowsOfTheSameTransactionAcrossWindows(LogMiningBufferType type) throws Exception {
+        try (var buffer = incremental(type)) {
+            buffer.add(row("a", 100, 100, 1, 0, "base", "7"));
+            buffer.add(row("a", 110, 100, 2, 0, "undone", "10"));
+            buffer.add(row("b", 110, 110, 1, 0, "other", "10"));
+            assertThat(buffer.completeWindow(115)).isEqualTo(100);
+            buffer.beginWindow();
+            buffer.add(row("a", 120, 0, 3, 1, "same SCN", "11"));
+            buffer.add(row("a", 120, 0, 36, 1, null, "7"));
+            buffer.add(row("a", 130, 0, 1, 0, "later", "12"));
+            buffer.add(row("b", 135, 0, 7, 0, null));
+            buffer.add(row("a", 140, 0, 7, 0, null));
+            assertThat(buffer.requiresReconstruction()).isFalse();
+            final var committed = buffer.committedTransactions();
+            assertThat(committed).extracting(LogMinerTransactionBuffer.Transaction::id).containsExactly("b", "a");
+            assertThat(read(committed.get(0))).extracting(LogMinerRow::redo).containsExactly("other");
+            assertThat(read(committed.get(1))).extracting(LogMinerRow::redo).containsExactly("base", "same SCN", "later");
+            assertThat(buffer.bufferedRecords()).isEqualTo(4);
+            committed.forEach(buffer::release);
+            assertThat(buffer.completeWindow(145)).isEqualTo(145);
+            assertThat(buffer.diskBytes()).isZero();
+            assertThat(buffer.memoryBytes()).isZero();
+        }
+        assertEmptyDirectory();
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldUndoBothTheAssembledStatementAndItsTriggerThenAppendAfterEmptying(LogMiningBufferType type) {
+        try (var buffer = incremental(type)) {
+            final var first = new LogMinerRow(100, 100, 0, "a", 3, 0, "APP", "MAIN", null, "x".repeat(8192),
+                    "-2147483648", 0, 1, Instant.EPOCH, 7);
+            buffer.add(first);
+            buffer.add(new LogMinerRow(100, 100, 0, "a", 3, 0, null, null, null, "end", "-2147483648", 1, 0, Instant.EPOCH, 7));
+            buffer.add(new LogMinerRow(101, 100, 0, "a", 1, 1, "APP", "AUDIT", null, "trigger", "4294967294", 0, 0, Instant.EPOCH, 8));
+            assertThat(buffer.bufferedRecords()).isEqualTo(2);
+            buffer.add(row("a", 102, 100, 36, 0, null, "2147483647"));
+            assertThat(buffer.bufferedRecords()).isZero();
+            assertThat(buffer.completeWindow(104)).isEqualTo(100);
+            assertThat(buffer.openTransactionDetails()).containsExactly(new LogMinerTransactionBuffer.OpenTransactionDetails("a", 100, 0));
+            assertThat(buffer.diskBytes()).isZero();
+            buffer.beginWindow();
+            buffer.add(row("a", 109, 0, 1, 0, "after savepoint", "8"));
+            buffer.add(row("a", 110, 0, 36, 0, null, "-2")); // Unsigned boundary 4294967294.
+            buffer.add(row("a", 111, 0, 7, 0, null));
+            assertThat(read(buffer.committedTransactions().get(0))).extracting(LogMinerRow::redo).containsExactly("after savepoint");
+        }
+    }
+
+    @Test
+    void shouldDiscardTheFullRollbackAcrossWindows() {
+        try (var buffer = incremental(LogMiningBufferType.HYBRID)) {
+            buffer.add(row("a", 100, 100, 1, 1, "pending", "7"));
+            buffer.completeWindow(110);
+            buffer.beginWindow();
+            buffer.add(row("a", 112, 0, 36, 1, null, "-1"));
+            assertThat(buffer.committedTransactions()).isEmpty();
+            assertThat(buffer.completeWindow(114)).isEqualTo(114);
+            assertThat(buffer.bufferedRecords()).isZero();
+            assertThat(buffer.diskBytes()).isZero();
+            assertThat(buffer.memoryBytes()).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldFreeFullyRolledBackPayloadBeforeTheNextTransactionInTheWindow(LogMiningBufferType type) {
+        final long memory = type == LogMiningBufferType.MEMORY ? 7000 : 1000;
+        try (var buffer = new LogMinerTransactionBuffer(memory, 65536, 10, directory, 6500, 0, type, true)) {
+            final String sql = "x".repeat(2600);
+            buffer.add(row("a", 101, 100, 1, 0, sql, "6"));
+            buffer.add(row("a", 102, 100, 36, 1, null, "-1"));
+            assertThat(buffer.bufferedRecords()).isZero();
+            assertThat(buffer.diskBytes()).isZero();
+            assertThat(buffer.memoryBytes()).isLessThan(500L);
+            final var live = row("b", 111, 110, 1, 0, sql, "7");
+            buffer.add(live);
+            buffer.add(row("b", 112, 110, 7, 0, null));
+            final var committed = buffer.committedTransactions();
+            assertThat(committed).hasSize(1);
+            assertThat(read(committed.get(0))).containsExactly(live);
+            buffer.release(committed.get(0));
+            assertThat(buffer.completeWindow(120)).isEqualTo(120);
+            assertThat(buffer.memoryBytes()).isZero();
+            assertThat(buffer.diskBytes()).isZero();
+        }
+    }
+
+    @Test
+    void shouldRejectDataAfterTerminalRollbackAndConflictingCommit() {
+        for (int op : List.of(1, 7)) {
+            try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+                buffer.add(row("a", 100, 100, 1, 0, "pending", "7"));
+                buffer.add(row("a", 101, 100, 36, 1, null, "-1"));
+                assertThatThrownBy(() -> buffer.add(row("a", 102, 100, op, 0, null, "10")))
+                        .hasMessageContaining("XID=a").hasMessageContaining("102");
+                assertThatThrownBy(buffer::committedTransactions).isInstanceOf(IllegalStateException.class);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldSeparateCommittedAndRolledBackLifetimesWhenAnXidIsReusedInOneWindow(LogMiningBufferType type) {
+        try (var buffer = incremental(type)) {
+            final var first = row("a", 100, 100, 1, 0, "first", "7");
+            final var last = row("a", 140, 130, 1, 0, "last", "8");
+            buffer.add(first);
+            buffer.add(row("a", 101, 100, 7, 0, null));
+            buffer.add(row("a", 110, 110, 6, 0, null));
+            buffer.add(row("a", 111, 110, 1, 0, "aborted", "7"));
+            buffer.add(row("a", 112, 110, 36, 1, null, "-1"));
+            buffer.add(row("a", 130, 130, 6, 0, null));
+            buffer.add(last);
+
+            final var committed = buffer.committedTransactions();
+            assertThat(committed).hasSize(1);
+            assertThat(read(committed.get(0))).containsExactly(first);
+            buffer.release(committed.get(0));
+            assertThat(buffer.completeWindow(145)).isEqualTo(130);
+            buffer.beginWindow();
+            buffer.add(row("a", 155, 130, 7, 0, null));
+            final var next = buffer.committedTransactions();
+            assertThat(next).hasSize(1);
+            assertThat(read(next.get(0))).containsExactly(last);
+            buffer.release(next.get(0));
+            assertThat(buffer.completeWindow(160)).isEqualTo(160);
+            assertThat(buffer.memoryBytes()).isZero();
+            assertThat(buffer.diskBytes()).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void shouldKeepAnUnresolvedLifetimeOutOfAnotherCommitWhenStartIsMissing(boolean incrementalMode) {
+        for (boolean realStart : List.of(false, true)) {
+            try (var buffer = new LogMinerTransactionBuffer(65536, 65536, 10, directory, 6500, 100, LogMiningBufferType.MEMORY, incrementalMode)) {
+                if (realStart) {
+                    buffer.add(row("a", 100, 0, 6, 0, null));
+                }
+                buffer.add(row("a", 101, 0, 1, 0, "old", "7"));
+                assertThat(buffer.completeWindow(120)).isEqualTo(realStart ? 100L : 101L);
+                buffer.beginWindow();
+                assertThatThrownBy(() -> buffer.add(row("a", 151, 150, 1, 0, "new", "8")))
+                        .hasMessageContaining("START_SCN").hasMessageContaining("XID=a");
+                assertThatThrownBy(buffer::committedTransactions).isInstanceOf(IllegalStateException.class);
+            }
+        }
+    }
+
+    @Test
+    void shouldKeepDistinctCommitOffsetsWhenRestartingWithTheRereadStrategy() {
+        try (var buffer = new LogMinerTransactionBuffer(65536, 65536, 10, directory, 1_000_000, 0, LogMiningBufferType.MEMORY)) {
+            final var first = row("a", 101, 100, 1, 0, "first", "6");
+            final var second = row("a", 111, 110, 1, 0, "second", "6");
+            buffer.add(row("a", 100, 100, 6, 0, null));
+            buffer.add(first);
+            buffer.add(row("a", 102, 100, 7, 0, null));
+            buffer.add(row("a", 110, 110, 6, 0, null));
+            buffer.add(second);
+            buffer.add(row("a", 112, 110, 7, 0, null));
+            final var committed = buffer.committedTransactions();
+            assertThat(committed).extracting(LogMinerTransactionBuffer.Transaction::commitLsn).containsExactly(102L, 112L);
+            assertThat(read(committed.get(0))).containsExactly(first);
+            assertThat(read(committed.get(1))).containsExactly(second);
+        }
+    }
+
+    @Test
+    void shouldStopBeforePublishingIndistinguishableCommitPositionsForAReusedXid() {
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.add(row("a", 100, 100, 6, 0, null));
+            buffer.add(row("a", 110, 100, 7, 0, null));
+            buffer.add(row("a", 110, 110, 6, 0, null));
+            buffer.add(row("a", 110, 110, 7, 0, null));
+            assertThatThrownBy(buffer::committedTransactions).hasMessageContaining("commit").hasMessageContaining("110");
+        }
+    }
+
+    @Test
+    void shouldApplyRecoveryEvidenceAfterAssemblyAndRejectACollidingStart() {
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            final List<String> sql = new ArrayList<>();
+            buffer.setRecoveryFilter(row -> {
+                sql.add(row.redo());
+                return true;
+            });
+            buffer.add(new LogMinerRow(100, 100, 0, "victim", 1, 0, null, null, null, "first", "4", 0, 1, Instant.EPOCH, 7));
+            buffer.add(new LogMinerRow(100, 0, 0, "victim", 1, 0, null, null, null, "second", "4", 1, 0, Instant.EPOCH, 7));
+            assertThat(sql).containsExactly("firstsecond");
+            assertThat(buffer.completeWindow(110)).isEqualTo(110);
+        }
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.setRecoveryFilter(row -> row.lsn() == 110);
+            buffer.add(row("a", 100, 100, 6, 0, null, "4"));
+            assertThatThrownBy(() -> buffer.add(row("a", 110, 110, 6, 0, null, "4")))
+                    .hasMessageContaining("XID=a").hasMessageContaining("110");
+        }
+    }
+
+    @Test
+    void shouldValidateEvenAConfirmedRecoveryVictimBeforeDiscardingItsRow() {
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.setRecoveryFilter(row -> true);
+            assertThatThrownBy(() -> buffer.add(row("victim", 111, 101, 1, 0, null, "broken")))
+                    .hasMessageContaining("XID=victim").hasMessageContaining("operation=1");
+            assertThatThrownBy(() -> buffer.completeWindow(120)).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void shouldRejectInvalidOrUnsupportedIncrementalHistoryBeforePublishing() {
+        for (var invalid : List.of(
+                row("bad", 111, 100, 36, 0, null, "-1"), row("bad", 111, 100, 36, 1, null, "4294967296"),
+                row("bad", 111, 100, 36, 0, null, null), row("bad", 111, 100, 1, 0, "bad", "-2147483649"),
+                row("bad", 111, 100, 2, 1, "bad", "abc"), row("bad", 111, 100, 5, 1, "DDL", "11"),
+                row("bad", 111, 100, 4, 0, "batch", "11"), row("bad", 111, 100, 13, 0, "lob", "11"),
+                row("bad", 111, 100, 14, 0, "lob", "11"), row("bad", 111, 100, 15, 0, null, "11"),
+                row("bad", 111, 100, 38, 0, null, "11"), row("bad", 111, 100, 99, 0, null, "11"),
+                row("bad", 111, 100, 7, 1, null, "11"))) {
+            try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+                buffer.add(row("ok", 108, 108, 1, 0, "ready", "5"));
+                buffer.add(row("ok", 109, 108, 7, 0, null));
+                assertThatThrownBy(() -> buffer.add(invalid)).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("111").hasMessageContaining("XID=bad").hasMessageContaining("operation=" + invalid.operation());
+                assertThatThrownBy(buffer::committedTransactions).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> buffer.completeWindow(150)).isInstanceOf(IllegalStateException.class);
+            }
+        }
+    }
+
+    @Test
+    void shouldRetainCleanDdlAndRejectUnverifiedDdlUndo() {
+        final var ddl = row("ddl", 105, 100, 5, 0, "alter table", "5");
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.add(ddl);
+            buffer.add(row("ddl", 106, 100, 7, 0, null));
+            assertThat(read(buffer.committedTransactions().get(0))).containsExactly(ddl);
+        }
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.add(ddl);
+            assertThatThrownBy(() -> buffer.add(row("ddl", 106, 100, 36, 0, null, "4")))
+                    .hasMessageContaining("XID=ddl").hasMessageContaining("operation=36");
+            assertThatThrownBy(() -> buffer.completeWindow(110)).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
     @Test
     void shouldRetainAndReleaseExactlyTheMemoryBudgetWithoutCreatingSpillStorage() throws Exception {
         final var unusedPath = directory.resolve("unused");

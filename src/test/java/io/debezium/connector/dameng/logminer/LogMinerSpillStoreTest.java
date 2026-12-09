@@ -13,6 +13,7 @@ import java.io.DataOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -24,9 +25,71 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import io.debezium.connector.dameng.DamengConnectorConfig.LogMiningBufferType;
+
 class LogMinerSpillStoreTest {
     @TempDir
     Path directory;
+
+    private LogMinerTransactionBuffer incremental(long quota) {
+        return new LogMinerTransactionBuffer(512, 65536, 10, directory, quota, 0, LogMiningBufferType.HYBRID, true);
+    }
+
+    private static LogMinerRow record(long scn, String rsId, int operation) {
+        return new LogMinerRow(scn, 100, 0, "tx", operation, 0, null, null, null, operation == 1 ? "x" : null,
+                rsId, 0, 0, Instant.EPOCH, 7);
+    }
+
+    private Path onlyFile() throws Exception {
+        try (var paths = Files.walk(directory)) {
+            final var files = paths.filter(Files::isRegularFile).toList();
+            assertThat(files).hasSize(1);
+            return files.get(0);
+        }
+    }
+
+    @Test
+    void shouldAvoidRewritingSpillForTenThousandBoundariesAtTheMaximum() throws Exception {
+        // This quota fits the original file, but no additional survivor frame.
+        try (var buffer = incremental(260)) {
+            buffer.add(record(100, "7", 1));
+            buffer.add(record(110, "9", 1));
+            buffer.finishWindow();
+            final var file = onlyFile();
+            final var time = Files.setLastModifiedTime(file, FileTime.fromMillis(123456000)).toFile().lastModified();
+            for (int i = 0; i < 10_000; i++) {
+                buffer.add(record(120 + i, "9", 36));
+            }
+            assertThat(buffer.bufferedRecords()).isEqualTo(2);
+            assertThat(Files.getLastModifiedTime(file).toMillis()).isEqualTo(time);
+            assertThat(onlyFile()).isEqualTo(file);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void shouldFailSpillUndoWithoutReplacingTheOriginalOnQuotaOrChecksumFailure(boolean quota) throws Exception {
+        try (var buffer = incremental(quota ? 260 : 4096)) {
+            buffer.add(record(100, "7", 1));
+            buffer.add(record(110, "9", 1));
+            buffer.finishWindow();
+            final var file = onlyFile();
+            final var original = Files.readAllBytes(file);
+            if (!quota) {
+                original[original.length - 1] ^= 1;
+                Files.write(file, original);
+            }
+            assertThatThrownBy(() -> buffer.add(record(120, "7", 36))).isInstanceOf(LogMinerSpillStore.StorageException.class)
+                    .hasMessageContaining(quota ? "max.bytes" : "decode");
+            assertThat(Files.readAllBytes(file)).containsExactly(original);
+            assertThat(onlyFile()).isEqualTo(file);
+            assertThat(buffer.diskBytes()).isEqualTo(original.length);
+            assertThatThrownBy(buffer::committedTransactions).isInstanceOf(LogMinerSpillStore.StorageException.class);
+        }
+        try (var paths = Files.list(directory)) {
+            assertThat(paths.toList()).isEmpty();
+        }
+    }
 
     @Test
     void shouldPreserveDiagnosticsAndEveryUtf16CodeUnit() throws Exception {

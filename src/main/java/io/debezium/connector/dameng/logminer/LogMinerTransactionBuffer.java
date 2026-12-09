@@ -9,9 +9,14 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,13 +25,17 @@ import io.debezium.connector.dameng.DamengConnectorConfig.LogMiningBufferType;
 import io.debezium.connector.dameng.logminer.events.EventType;
 
 /**
- * Retains provisional transactions across mining windows. A boundary for an earlier
- * transaction requires reconstruction: DM can change old rows' rollback flags when
- * the complete range is mined. Files are disposable, never restart state.
+ * Retains provisional transactions across mining windows. The default strategy reconstructs
+ * carried transactions to see DM's final rollback flags. Incremental mining applies verified
+ * rollback markers to provisional rows. Files are disposable, never restart state.
  */
 public final class LogMinerTransactionBuffer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(LogMinerTransactionBuffer.class);
     private final Map<String, Transaction> transactions = new LinkedHashMap<>();
+    private final boolean incremental;
+    private Predicate<LogMinerRow> recoveryFilter;
+    // A committed lifetime can remain queued for dispatch when a later START reuses its XID.
+    private final Set<Transaction> displacedCommits = new LinkedHashSet<>();
     private final long memoryLimit;
     private final long maxSqlBytes;
     private final long maxTransactions;
@@ -62,6 +71,12 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
 
     public LogMinerTransactionBuffer(long memoryLimit, long maxSqlBytes, long maxTransactions, Path spillPath, long spillLimit,
                                      long baselineLsn, LogMiningBufferType bufferType) {
+        this(memoryLimit, maxSqlBytes, maxTransactions, spillPath, spillLimit, baselineLsn, bufferType, false);
+    }
+
+    public LogMinerTransactionBuffer(long memoryLimit, long maxSqlBytes, long maxTransactions, Path spillPath, long spillLimit,
+                                     long baselineLsn, LogMiningBufferType bufferType, boolean incremental) {
+        this.incremental = incremental;
         if (memoryLimit <= 0 || maxSqlBytes <= 0 || maxTransactions <= 0 || spillLimit <= 0) {
             throw new IllegalArgumentException("Dameng transaction buffer limits must be positive");
         }
@@ -71,6 +86,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         this.baselineLsn = baselineLsn;
         store = Objects.requireNonNull(bufferType) == LogMiningBufferType.HYBRID ? new LogMinerSpillStore(spillPath, spillLimit) : null;
         spillBuckets = store == null ? null : new Transaction[Long.SIZE - 1];
+    }
+
+    /** Apply this Task's database recovery evidence to complete logical rows. */
+    public void setRecoveryFilter(Predicate<LogMinerRow> filter) {
+        recoveryFilter = filter;
     }
 
     public void beginWindow() {
@@ -170,6 +190,25 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
 
     private void accept(LogMinerRow row) {
         final var eventType = row.eventType();
+        if (eventType == EventType.START) {
+            final var previous = transactions.get(row.transactionId());
+            if (previous != null) {
+                if (previous.isOpen()) {
+                    throw new IllegalStateException("Dameng START overlaps an unfinished transaction at " + row.position());
+                }
+                if (previous.isFullyRolledBack()) {
+                    release(previous);
+                }
+                else {
+                    transactions.remove(previous.id);
+                    displacedCommits.add(previous);
+                }
+            }
+        }
+        final long recordSetId = incremental ? validateIncrementalRow(row) : -1;
+        if (recoveryFilter != null && recoveryFilter.test(row)) {
+            return;
+        }
         if (eventType == EventType.SEQUENCE_MODIFY) {
             return;
         }
@@ -189,11 +228,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 throw new IllegalStateException("Missing cached Dameng transaction " + row.transactionId() + " at LSN " + row.lsn()
                         + "; retain archives and restart from a complete transaction boundary");
             }
-            if (transactions.size() >= maxTransactions) {
+            if ((long) transactions.size() + displacedCommits.size() >= maxTransactions) {
                 throw capacityFailure("Dameng resident transaction count exceeds log.mining.buffer.max.transactions=" + maxTransactions);
             }
             // Include 32 estimated bytes for the two eviction links and bucket index.
-            final long metadata = 288L + 2L * row.transactionId().length();
+            final long metadata = (incremental ? 304L : 288L) + 2L * row.transactionId().length();
             makeRoom(metadata);
             if (metadata > memoryLimit - memoryBytes) {
                 throw capacityFailure("Dameng pending transaction metadata exceeds log.mining.buffer.memory.bytes=" + memoryLimit);
@@ -203,8 +242,13 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
             memoryBytes += metadata;
             openTransactions++;
         }
+        tx.validateStart(row);
         final boolean wasOpen = tx.isOpen();
-        if (tx.carried && (eventType == EventType.COMMIT || eventType == EventType.XA_COMMIT || eventType == EventType.ROLLBACK || row.rollback() != 0)) {
+        if (incremental && !wasOpen) {
+            throw incrementalFailure(row, "row follows a terminal transaction marker");
+        }
+        if (!incremental && tx.carried
+                && (eventType == EventType.COMMIT || eventType == EventType.XA_COMMIT || eventType == EventType.ROLLBACK || row.rollback() != 0)) {
             reconstructionRequired = true;
         }
         tx.startLsn = Math.min(tx.startLsn, row.startLsn() > 0 ? row.startLsn() : row.lsn());
@@ -217,7 +261,17 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 // Tested DM versions identify terminal full rollback with operation
                 // 36, ROLL_BACK=1 and RS_ID=-1, even when the mined range omits START.
                 // Other rollback markers do not establish transaction completion.
+                if (incremental && tx.containsDdl) {
+                    throw incrementalFailure(row, "rollback of a transaction containing DDL");
+                }
                 tx.fullRollbackMarker = row.rollback() == 1 && "-1".equals(row.recordSetId());
+                if (incremental && tx.fullRollbackMarker) {
+                    // Keep the terminal identity for contradiction/reuse checks, but free the quota immediately.
+                    releasePayload(tx);
+                }
+                else if (incremental && recordSetId < tx.maxRecordSetId) {
+                    undo(tx, new RollbackBoundary(row.lsn(), recordSetId));
+                }
             }
             case START -> {
                 // The start position is recorded above. START is not a data row,
@@ -227,7 +281,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 // PRE_COMMIT alone does not complete a transaction.
             }
             default -> {
-                if (row.rollback() == 0) {
+                if (incremental || row.rollback() == 0) {
+                    if (incremental) {
+                        tx.containsDdl |= eventType == EventType.DDL;
+                        tx.maxRecordSetId = Math.max(tx.maxRecordSetId, recordSetId);
+                    }
                     final long bytes = estimatedBytes(row);
                     if (tx.file == null) {
                         makeRoom(bytes);
@@ -260,6 +318,99 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         }
     }
 
+    private static long validateIncrementalRow(LogMinerRow row) {
+        return switch (row.eventType()) {
+            case INSERT, UPDATE, DELETE -> recordSetId(row);
+            case ROLLBACK -> {
+                if (row.rollback() == 1 && "-1".equals(row.recordSetId())) {
+                    yield -1;
+                }
+                yield recordSetId(row);
+            }
+            case START -> -1;
+            case COMMIT, DDL, SEQUENCE_MODIFY -> {
+                if (row.rollback() != 0) {
+                    throw incrementalFailure(row, "unverified rollback flag");
+                }
+                yield -1;
+            }
+            default -> throw incrementalFailure(row, "unverified transaction operation");
+        };
+    }
+
+    private static IllegalStateException incrementalFailure(LogMinerRow row, String reason) {
+        return new IllegalStateException("Cannot apply Dameng incremental mining (" + reason + "), operation=" + row.operation()
+                + ", ROLL_BACK=" + row.rollback() + " at " + row.position() + ". Use reread from the retained offset");
+    }
+
+    // DM emits decimal record sequence numbers. Accept signed int32 and unsigned uint32
+    // encodings, reserving the literal -1 for the terminal rollback triple.
+    static long recordSetId(LogMinerRow row) {
+        final String id = row.recordSetId();
+        if (id != null && !id.isEmpty() && id.length() <= 11) {
+            final boolean negative = id.charAt(0) == '-';
+            final int start = negative ? 1 : 0;
+            long value = 0;
+            for (int i = start; i < id.length(); i++) {
+                final int digit = id.charAt(i) - '0';
+                if (digit < 0 || digit > 9) {
+                    throw incrementalFailure(row, "invalid RS_ID");
+                }
+                value = 10 * value + digit;
+            }
+            if (id.length() > start && (negative ? value > 1 && value <= 0x8000_0000L : value <= 0xffff_ffffL)) {
+                return negative ? 0x1_0000_0000L - value : value;
+            }
+        }
+        throw incrementalFailure(row, "invalid RS_ID");
+    }
+
+    record RollbackBoundary(long lsn, long recordSetId) {
+        boolean undoes(LogMinerRow row, long id) {
+            return row.lsn() < lsn && id > recordSetId;
+        }
+    }
+
+    private void undo(Transaction tx, RollbackBoundary boundary) {
+        final long previousCount = tx.recordCount;
+        if (tx.file != null) {
+            final var survivors = store.undo(tx.file, tx.diskBytes, tx.recordCount, tx.maxFrameBytes, boundary);
+            if (survivors == null) {
+                return;
+            }
+            tx.file = survivors.file();
+            tx.diskBytes = survivors.bytes();
+            tx.recordCount = survivors.rows();
+            tx.maxFrameBytes = survivors.maxFrameBytes();
+            tx.maxRecordSetId = survivors.maxRecordSetId();
+        }
+        else {
+            int kept = 0;
+            long maxId = -1;
+            for (var row : tx.rows) {
+                final long id = recordSetId(row);
+                if (boundary.undoes(row, id)) {
+                    final long bytes = estimatedBytes(row);
+                    tx.memoryBytes -= bytes;
+                    memoryBytes -= bytes;
+                }
+                else {
+                    tx.rows.set(kept++, row);
+                    maxId = Math.max(maxId, id);
+                }
+            }
+            if (kept == tx.rows.size()) {
+                return;
+            }
+            tx.rows.subList(kept, tx.rows.size()).clear();
+            tx.rows.trimToSize();
+            tx.recordCount = kept;
+            tx.maxRecordSetId = maxId;
+            updateSpillCandidate(tx);
+        }
+        bufferedRecords -= previousCount - tx.recordCount;
+    }
+
     public boolean requiresReconstruction() {
         return reconstructionRequired;
     }
@@ -267,7 +418,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
     /** Discard provisional images before rebuilding the entire safe replay range. */
     public void resetForReconstruction() {
         finishWindow();
-        for (var tx : List.copyOf(transactions.values())) {
+        for (var tx : retainedTransactions().toList()) {
             release(tx);
         }
         initialWindow = true;
@@ -309,6 +460,9 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
             return;
         }
         removeSpillCandidate(tx);
+        if (bucket < 0) {
+            return; // An undo emptied the resident transaction.
+        }
         tx.spillBucket = bucket;
         tx.nextSpill = spillBuckets[bucket];
         if (tx.nextSpill != null) {
@@ -372,23 +526,52 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         }
     }
 
+    private Stream<Transaction> retainedTransactions() {
+        final var current = transactions.values().stream();
+        return displacedCommits.isEmpty() ? current : Stream.concat(current, displacedCommits.stream());
+    }
+
     public List<Transaction> committedTransactions() {
         requireValidatedHistory();
-        return transactions.values().stream().filter(tx -> tx.commitLsn > 0)
+        final var committed = retainedTransactions().filter(tx -> tx.commitLsn > 0)
                 .sorted(Comparator.comparingLong(Transaction::commitLsn).thenComparing(Transaction::id)).toList();
+        if (!displacedCommits.isEmpty()) {
+            for (int i = 1; i < committed.size(); i++) {
+                final var previous = committed.get(i - 1);
+                final var next = committed.get(i);
+                if (previous.commitLsn == next.commitLsn && previous.id.equals(next.id)) {
+                    throw new IllegalStateException("Duplicate Dameng commit position for XID=" + next.id + " at LSN " + next.commitLsn);
+                }
+            }
+        }
+        return committed;
+    }
+
+    private void releasePayload(Transaction tx) {
+        if (tx.file != null) {
+            store.delete(tx.file, tx.diskBytes);
+            tx.file = null;
+            tx.diskBytes = 0;
+        }
+        removeSpillCandidate(tx);
+        memoryBytes -= tx.memoryBytes;
+        bufferedRecords -= tx.recordCount;
+        tx.rows = null;
+        tx.memoryBytes = 0;
+        tx.recordCount = 0;
+        tx.maxFrameBytes = 0;
+        tx.maxRecordSetId = -1;
     }
 
     public void release(Transaction tx) {
-        if (tx.file != null) {
-            store.delete(tx.file, tx.diskBytes);
-        }
-        removeSpillCandidate(tx);
+        releasePayload(tx);
         if (tx.isOpen()) {
             openTransactions--;
         }
-        memoryBytes -= tx.memoryBytes + tx.metadataBytes;
-        bufferedRecords -= tx.recordCount;
-        transactions.remove(tx.id);
+        memoryBytes -= tx.metadataBytes;
+        if (!transactions.remove(tx.id, tx)) {
+            displacedCommits.remove(tx);
+        }
     }
 
     public long completeWindow(long end) {
@@ -399,7 +582,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         transactions.values().forEach(tx -> tx.carried = true);
         initialWindow = false;
         dispatchProgress = null;
-        return transactions.values().stream().mapToLong(tx -> tx.startLsn).min().orElse(end);
+        return retainedTransactions().mapToLong(tx -> tx.startLsn).min().orElse(end);
     }
 
     public long memoryBytes() {
@@ -425,6 +608,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
     public List<OpenTransactionDetails> openTransactionDetails() {
         return transactions.values().stream().filter(Transaction::isOpen)
                 .map(tx -> new OpenTransactionDetails(tx.id, tx.startLsn, tx.recordCount)).toList();
+    }
+
+    public Optional<OpenTransactionDetails> openTransactionAt(long lsn) {
+        return transactions.values().stream().filter(tx -> tx.startLsn == lsn && tx.isOpen()).findFirst()
+                .map(tx -> new OpenTransactionDetails(tx.id, tx.startLsn, tx.recordCount));
     }
 
     public long windowBytes() {
@@ -460,7 +648,9 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
             }
         }
         finally {
+            recoveryFilter = null;
             transactions.clear();
+            displacedCommits.clear();
             if (spillBuckets != null) {
                 java.util.Arrays.fill(spillBuckets, null);
             }
@@ -498,11 +688,16 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
     public final class Transaction {
         private final String id;
         private final long metadataBytes;
+        // startLsn is a replay floor and may be clamped to the snapshot baseline.
+        private final long firstSeenLsn;
+        private long knownStartLsn;
         private long startLsn;
         private long commitLsn;
         private boolean fullRollbackMarker;
         private boolean carried;
-        private List<LogMinerRow> rows = new ArrayList<>();
+        private boolean containsDdl;
+        private long maxRecordSetId = -1;
+        private ArrayList<LogMinerRow> rows = new ArrayList<>();
         private Path file;
         private long memoryBytes;
         private long diskBytes;
@@ -515,7 +710,21 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         private Transaction(LogMinerRow row, long metadataBytes) {
             id = row.transactionId();
             startLsn = row.startLsn() > 0 ? row.startLsn() : row.lsn();
+            firstSeenLsn = row.lsn();
+            knownStartLsn = row.eventType() == EventType.START ? row.lsn() : 0;
             this.metadataBytes = metadataBytes;
+        }
+
+        private void validateStart(LogMinerRow row) {
+            final long start = row.startLsn();
+            if (start <= 0) {
+                return;
+            }
+            if ((knownStartLsn > 0 && start != knownStartLsn) || start > firstSeenLsn) {
+                throw new IllegalStateException("Conflicting Dameng START_SCN=" + start + " at " + row.position()
+                        + "; cannot associate the row with the buffered transaction");
+            }
+            knownStartLsn = start;
         }
 
         public String id() {
