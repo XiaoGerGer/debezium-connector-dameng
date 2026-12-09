@@ -70,6 +70,7 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
     private long objectTablesVersion = Long.MIN_VALUE;
     private DamengDdlParser ddlParser = new DamengDdlParser();
     private DamengOffsetContext offset;
+    private DamengStandbySupport standby;
 
     private record CachedPhysicalTable(Table historical, long objectId, Table physical) {
     }
@@ -85,6 +86,10 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
         this.clock = clock;
         this.schema = schema;
         this.metrics = Objects.requireNonNull(metrics);
+    }
+
+    void setStandbySupport(DamengStandbySupport standby) {
+        this.standby = standby;
     }
 
     @Override
@@ -110,17 +115,12 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
             ddlParser = connection.createDdlParser();
             final boolean incremental = config.getTransactionStrategy() == DamengConnectorConfig.TransactionStrategy.INCREMENTAL;
             if (connection.requiresDatabaseLineage()) {
-                if (incremental) {
-                    throw new IllegalStateException("Incremental Dameng transaction mining requires a standalone NORMAL database");
-                }
                 connection.validatePrimaryStandbyIdentity(offset);
             }
             else {
                 offset.validateDatabaseMagic(connection.databaseMagic());
             }
-            final var recovery = incremental
-                    ? connection.readRecoveryState(offset, config.getLogMiningBufferMemoryBytes(), config.getLogMiningBufferMaxTransactions())
-                    : null;
+            final var recovery = incremental ? readRecoveryState() : null;
             mine(context, partition, recovery);
         }
         catch (SQLException | RuntimeException e) {
@@ -131,6 +131,24 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
                 LOGGER.error("Dameng LogMiner streaming failed: {}", e.getMessage(), e);
             }
             errorHandler.setProducerThrowable(e);
+        }
+    }
+
+    private DamengRecoveryState readRecoveryState() throws SQLException {
+        final long memoryLimit = config.getLogMiningBufferMemoryBytes();
+        final long transactionLimit = config.getLogMiningBufferMaxTransactions();
+        if (config.isStandbyMiningEnabled()) {
+            return standby.readRecoveryState(connection, memoryLimit, transactionLimit);
+        }
+        return connection.readRecoveryState(offset, memoryLimit, transactionLimit);
+    }
+
+    private void validateRecoveryGeneration(DamengRecoveryState recovery) throws SQLException {
+        if (standby == null) {
+            connection.validateRecoveryGeneration(recovery);
+        }
+        else {
+            standby.validateRecoveryGeneration(connection, recovery);
         }
     }
 
@@ -246,14 +264,13 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
         if (connection.requiresDatabaseLineage()) {
             // Cached transactions may include an unacknowledged old-primary
             // tail. A changed source generation requires a fresh buffer.
-            connection.validateUnchangedPrimary();
             connection.validatePrimaryStandbyIdentity(offset);
         }
-        else if (recovery != null) {
-            connection.validateRecoveryGeneration(recovery);
-        }
-        else {
+        else if (recovery == null) {
             connection.validateServerRole();
+        }
+        if (recovery != null) {
+            validateRecoveryGeneration(recovery);
         }
     }
 
@@ -279,7 +296,7 @@ public final class DamengStreamingChangeEventSource implements StreamingChangeEv
 
     private void validateBeforeDispatch(long end, DamengRecoveryState recovery) throws SQLException {
         if (recovery != null) {
-            connection.validateRecoveryGeneration(recovery);
+            validateRecoveryGeneration(recovery);
         }
         // A graceful switchover can demote a still-connected session.
         // Validate before publishing the window instead of mining a standby.

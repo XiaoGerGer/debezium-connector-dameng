@@ -18,6 +18,7 @@ final class DamengStandbySupport {
     private final DamengConnectorConfig config;
     private final DamengConnection primary;
     private DamengDatabaseIdentity primaryIdentity;
+    private DamengRecoveryState.Generation readerGeneration;
 
     DamengStandbySupport(DamengConnectorConfig config, DamengConnection primary) {
         this.config = config;
@@ -55,11 +56,27 @@ final class DamengStandbySupport {
         }
     }
 
+    DamengRecoveryState readRecoveryState(DamengConnection reader, long memoryLimit, long transactionLimit) throws SQLException {
+        validate(reader);
+        final var local = reader.readRecoveryGeneration(reader.primaryStandbyIdentity());
+        final var recovery = primary.readRollbackEvidence(primaryIdentity, memoryLimit, transactionLimit);
+        validate(reader);
+        local.validateUnchanged(reader.readRecoveryGeneration(reader.primaryStandbyIdentity()));
+        readerGeneration = local;
+        return recovery;
+    }
+
+    void validateRecoveryGeneration(DamengConnection reader, DamengRecoveryState recovery) throws SQLException {
+        validatePrimary();
+        recovery.generation().validateUnchanged(primary.readRecoveryGeneration(primaryIdentity));
+        readerGeneration.validateUnchanged(reader.readRecoveryGeneration(reader.primaryStandbyIdentity()));
+    }
+
     private void validatePrimary() throws SQLException {
         final var current = readPrimaryIdentity();
         if (current.permanentMagic() != primaryIdentity.permanentMagic() || current.databaseMagic() != primaryIdentity.databaseMagic()
                 || !current.openGuid().equals(primaryIdentity.openGuid())) {
-            throw new SQLException("Dameng primary changed during standby snapshot coordination; reconnect and restart the incomplete operation", "08006");
+            throw new SQLException("Dameng primary changed during standby capture; reconnect and restart the incomplete operation", "08006");
         }
     }
 

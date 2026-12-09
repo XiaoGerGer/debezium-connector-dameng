@@ -77,6 +77,9 @@ class DamengFailoverConnectionTest {
             doNothing().when(connection).validateServerRole();
             doReturn(new DamengDatabaseIdentity(1, 10, 200, history, 30)).when(connection).readPrimaryStandbyIdentity();
             assertThatThrownBy(connection::validateUnchangedPrimary).isInstanceOf(SQLException.class).hasMessageContaining("changed while reading");
+            assertThatThrownBy(() -> connection.validatePrimaryStandbyIdentity(offset)).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("changed while reading");
+            assertThat(connection.primaryStandbyIdentity()).isSameAs(ready);
         }
     }
 

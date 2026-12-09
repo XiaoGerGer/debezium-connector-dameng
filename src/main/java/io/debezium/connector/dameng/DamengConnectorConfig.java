@@ -103,7 +103,7 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
             .withDisplayName("Log mining transaction strategy").withEnum(TransactionStrategy.class, TransactionStrategy.REREAD)
             .withWidth(Width.MEDIUM).withImportance(Importance.HIGH)
             .withDescription("Use reread to reconstruct open transactions, or incremental for forward-only windows with rollback markers "
-                    + "on a verified standalone native-mode DM source using local transactions.");
+                    + "on a verified native-mode DM source using local transactions.");
     public static final Field LOG_MINING_WINDOW_STRATEGY = Field.create("log.mining.window.strategy")
             .withDisplayName("Mining window strategy").withEnum(MiningWindowStrategy.class, MiningWindowStrategy.ARCHIVE_BYTES)
             .withWidth(Width.MEDIUM).withImportance(Importance.MEDIUM)
@@ -278,9 +278,7 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
         if (getLogMiningWindowMaxBytes() <= 0) {
             throw new IllegalArgumentException("Dameng mining window byte budget must be positive");
         }
-        if (getTransactionStrategy() == TransactionStrategy.INCREMENTAL && isStandbyMiningEnabled()) {
-            throw new IllegalArgumentException("Dameng log.mining.transaction.strategy=incremental requires a standalone NORMAL database");
-        }
+        getTransactionStrategy();
         getMiningWindowStrategy();
         getLogMiningBufferType();
         validateRemovedMiningWindowSettings(config, LOG_MINING_WINDOW_STRATEGY, (field, value, problem) -> {

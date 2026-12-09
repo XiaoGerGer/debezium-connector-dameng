@@ -198,11 +198,26 @@ public class DamengConnection extends JdbcConnection {
 
     /** Bind only a complete sample taken on one connection in a single database generation. */
     DamengRecoveryState readRecoveryState(DamengOffsetContext offset, long memoryLimit, long transactionLimit) throws SQLException {
-        if (isStandbyMining() || DamengCompatibilityMode.parse(getIniParameter("COMPATIBLE_MODE")) != DamengCompatibilityMode.NATIVE) {
-            throw new ConnectException("Incremental Dameng mining requires standalone NORMAL capture and native COMPATIBLE_MODE=0");
+        final var identity = primaryStandbyIdentity();
+        final var state = readRollbackEvidence(identity, memoryLimit, transactionLimit);
+        if (identity == null) {
+            offset.acceptRecoveryGeneration(state.generation());
+        }
+        return state;
+    }
+
+    DamengRecoveryState readRollbackEvidence(DamengDatabaseIdentity identity, long memoryLimit, long transactionLimit) throws SQLException {
+        if (isStandbyMining()) {
+            throw new ConnectException("Sample Dameng crash rollback evidence on the current primary");
+        }
+        if (DamengCompatibilityMode.parse(getIniParameter("COMPATIBLE_MODE")) != DamengCompatibilityMode.NATIVE) {
+            throw new ConnectException("Incremental Dameng mining requires native COMPATIBLE_MODE=0");
         }
         final var session = connection();
-        final var before = readRecoveryGeneration();
+        if (identity != null) {
+            validateUnchangedPrimary(identity);
+        }
+        final var before = readRecoveryGeneration(identity);
         // Leave headroom for the redo cache even if the recovery view fills the budget.
         final long maxKeys = Math.min(transactionLimit, memoryLimit / 2 / DamengRecoveryState.BYTES_PER_KEY);
         final var keys = prepareQueryAndMap("SELECT TRX_ID, BEGIN_LSN FROM V$RECV_ROLLBACK_TRX",
@@ -227,11 +242,13 @@ public class DamengConnection extends JdbcConnection {
                     return accepted;
                 });
         final long upperLsn = currentLsn();
-        before.validateUnchanged(readRecoveryGeneration());
+        before.validateUnchanged(readRecoveryGeneration(identity));
+        if (identity != null) {
+            validateUnchangedPrimary(identity);
+        }
         if (connection() != session) {
             throw new SQLException("Dameng JDBC session changed while sampling startup rollback evidence; retry the sample", "08006");
         }
-        offset.acceptRecoveryGeneration(before);
         final var state = new DamengRecoveryState(before, upperLsn, keys);
         LOGGER.info("Dameng startup rollback sample: startupCount={}, retainedKeys={}, upperLsn={}, reservedBytes={}",
                 before.startupCount(), keys.size(), upperLsn, state.reservedBytes());
@@ -239,16 +256,18 @@ public class DamengConnection extends JdbcConnection {
     }
 
     void validateRecoveryGeneration(DamengRecoveryState recovery) throws SQLException {
-        recovery.generation().validateUnchanged(readRecoveryGeneration());
+        recovery.generation().validateUnchanged(readRecoveryGeneration(primaryStandbyIdentity()));
     }
 
-    private DamengRecoveryState.Generation readRecoveryGeneration() throws SQLException {
-        // One result ties the local database generation to the global instance inventory.
-        // DSC_ROLE is non-null even on a one-member DSC. Multiple global rows identify a cluster.
+    DamengRecoveryState.Generation readRecoveryGeneration(DamengDatabaseIdentity identity) throws SQLException {
+        // GV$INSTANCE also lists physical replicas. For HA the verified history already
+        // requires N_EP=1; check the local role and DSC flag on the member being read.
+        final String instanceView = identity == null ? "GV$INSTANCE" : "V$INSTANCE";
+        final String expectedRole = identity == null ? "NORMAL" : (isStandbyMining() ? "STANDBY" : "PRIMARY");
         return queryAndMap("SELECT R.DB_MAGIC, D.STARTUP_COUNT, I.MODE$, I.STATUS$, I.DSC_ROLE, D.LAST_STARTUP_TIME "
-                + "FROM V$RLOG R, V$DATABASE D, GV$INSTANCE I", rs -> {
+                + "FROM V$RLOG R, V$DATABASE D, " + instanceView + " I", rs -> {
                     if (!rs.next()) {
-                        throw new SQLException("Missing Dameng startup information; waiting for an OPEN NORMAL instance", "08006");
+                        throw new SQLException("Missing Dameng startup information; waiting for an OPEN instance", "08006");
                     }
                     final long magic = rs.getLong(1);
                     if (rs.wasNull() || magic == 0) {
@@ -258,8 +277,8 @@ public class DamengConnection extends JdbcConnection {
                     if (rs.wasNull() || count <= 0) {
                         throw new SQLException("Invalid V$DATABASE.STARTUP_COUNT for Dameng incremental mining");
                     }
-                    if (!"NORMAL".equalsIgnoreCase(rs.getString(3))) {
-                        throw new ConnectException("Dameng incremental mining requires a standalone NORMAL database");
+                    if (!expectedRole.equalsIgnoreCase(rs.getString(3)) || (identity != null && identity.readingDatabaseMagic() != magic)) {
+                        throw new SQLException("Dameng mining member changed; reconnect to the expected OPEN " + expectedRole + " member", "08006");
                     }
                     if (!"OPEN".equalsIgnoreCase(rs.getString(4))) {
                         throw new SQLException("Dameng incremental mining requires an OPEN database", "08006");
@@ -890,19 +909,30 @@ public class DamengConnection extends JdbcConnection {
         if (isStandbyMining() && identity.currentLsn() < Math.max(offset.getLsn(), Math.max(offset.getChangeLsn(), offset.getCommitLsn()))) {
             throw new SQLException("Dameng standby has not replayed through the stored offset; waiting for replay before recovery", "08006");
         }
+        if (primaryStandbyIdentity != null) {
+            requireSamePrimary(primaryStandbyIdentity, identity);
+        }
         offset.validatePrimaryStandbyIdentity(identity);
         primaryStandbyIdentity = identity;
     }
 
     public void validateUnchangedPrimary() throws SQLException {
-        validateServerRole();
-        if (primaryStandbyIdentity != null) {
-            final var current = readPrimaryStandbyIdentity();
-            if (!current.openGuid().equals(primaryStandbyIdentity.openGuid()) || current.databaseMagic() != primaryStandbyIdentity.databaseMagic()
-                    || current.permanentMagic() != primaryStandbyIdentity.permanentMagic()
-                    || current.readingDatabaseMagic() != primaryStandbyIdentity.readingDatabaseMagic()) {
-                throw new SQLException("Dameng primary changed while reading a mining window; reconnect and replay the window", "08006");
-            }
+        validateUnchangedPrimary(primaryStandbyIdentity);
+    }
+
+    private void validateUnchangedPrimary(DamengDatabaseIdentity expected) throws SQLException {
+        if (expected == null) {
+            validateServerRole();
+        }
+        else {
+            requireSamePrimary(expected, readPrimaryStandbyIdentity());
+        }
+    }
+
+    private static void requireSamePrimary(DamengDatabaseIdentity expected, DamengDatabaseIdentity current) throws SQLException {
+        if (!current.openGuid().equals(expected.openGuid()) || current.databaseMagic() != expected.databaseMagic()
+                || current.permanentMagic() != expected.permanentMagic() || current.readingDatabaseMagic() != expected.readingDatabaseMagic()) {
+            throw new SQLException("Dameng primary changed while reading a mining window; reconnect and replay the window", "08006");
         }
     }
 

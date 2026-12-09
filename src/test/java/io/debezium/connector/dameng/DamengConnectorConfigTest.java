@@ -31,8 +31,8 @@ class DamengConnectorConfigTest {
         assertThat(DamengConnectorConfig.configDef().configKeys().get(property).defaultValue).isEqualTo("reread");
         assertThatThrownBy(() -> new DamengConnectorConfig(configuration().with(property, "invalid").build()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(property);
-        assertThatThrownBy(() -> new DamengConnectorConfig(configuration().with(property, "incremental")
-                .with("database.capture.role", "standby").build())).hasMessageContaining("standalone");
+        assertThat(new DamengConnectorConfig(configuration().with(property, "incremental").with("database.capture.role", "standby").build())
+                .getTransactionStrategy()).isEqualTo(DamengConnectorConfig.TransactionStrategy.INCREMENTAL);
     }
 
     @Test

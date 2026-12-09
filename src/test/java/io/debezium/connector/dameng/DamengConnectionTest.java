@@ -159,6 +159,41 @@ class DamengConnectionTest {
         assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).hasMessageContaining("COMPATIBLE_MODE");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void shouldUseRecoveryEvidenceOnlyFromTheCurrentWritableMember(boolean standby) throws SQLException {
+        final var keys = mock(ResultSet.class);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getLong(1)).thenReturn(12075L);
+        when(keys.getLong(2)).thenReturn(100L);
+        final var connection = recoveryConnection(keys, 2);
+        final var identity = new DamengDatabaseIdentity(1, 10, 300, List.of(
+                new DamengDatabaseIdentity.OpenRecord("open", java.time.Instant.EPOCH, 10, 0)), standby ? 11 : 10);
+        doReturn(identity).when(connection).primaryStandbyIdentity();
+        doReturn(standby).when(connection).isStandbyMining();
+        doReturn(identity).when(connection).readPrimaryStandbyIdentity();
+        final var observation = new AtomicInteger();
+        doAnswer(call -> {
+            final var generation = recoveryGeneration(observation.incrementAndGet() <= 2 ? 2 : 3);
+            when(generation.getString(3)).thenReturn(standby ? "STANDBY" : "PRIMARY");
+            when(generation.getLong(1)).thenReturn(identity.readingDatabaseMagic());
+            return call.<ResultSetMapper<Object>> getArgument(1).apply(generation);
+        }).when(connection).queryAndMap(contains("V$INSTANCE I"), any());
+        final var offset = recoveryOffset();
+        offset.validatePrimaryStandbyIdentity(identity);
+        if (standby) {
+            assertThatThrownBy(() -> connection.readRecoveryState(offset, 8192, 10)).hasMessageContaining("current primary");
+            verify(keys, never()).next();
+            return;
+        }
+        final var state = connection.readRecoveryState(offset, 8192, 10);
+        assertThat(state.skip(new LogMinerRow(100, 0, 0, "2F2B", 6, 0, null, null, null, null, "1", 0, 0, null))).isTrue();
+        assertThat(offset.getOffset().get(DamengOffsetContext.PRIMARY_OPEN_GUID_KEY)).isEqualTo("open");
+        assertThat(offset.getOffset()).doesNotContainKey("startup_count");
+        assertThatThrownBy(() -> connection.validateRecoveryGeneration(state))
+                .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("08006"));
+    }
+
     private static DamengOffsetContext recoveryOffset() {
         return new DamengOffsetContext(new DamengConnectorConfig(DamengTestConfiguration.configuration().build()), 100);
     }

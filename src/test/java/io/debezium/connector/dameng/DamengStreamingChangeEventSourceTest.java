@@ -286,8 +286,10 @@ class DamengStreamingChangeEventSourceTest {
         assertThat(metrics.getReconstructionSessions()).isZero();
     }
 
-    @Test
-    void shouldDiscardTheUnpublishedWindowWhenDatabaseRestartsDuringMining() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void shouldDiscardTheUnpublishedWindowWhenDatabaseRestartsDuringMining(boolean primaryStandby) throws Exception {
+        when(connection.requiresDatabaseLineage()).thenReturn(primaryStandby);
         config = new DamengConnectorConfig(config.getConfig().edit().with("log.mining.transaction.strategy", "incremental").build());
         createSource();
         final var recovery = new DamengRecoveryState(new DamengRecoveryState.Generation(42L, 2L), 150L, Set.of());
@@ -376,11 +378,11 @@ class DamengStreamingChangeEventSourceTest {
             config = new DamengConnectorConfig(config.getConfig().edit().with("database.capture.role", "standby").build());
             when(connection.requiresDatabaseLineage()).thenReturn(true);
             createSource();
-            doThrow(new SQLException("primary changed", "08006")).when(connection).validateUnchangedPrimary();
             final var offset = new DamengOffsetContext(config, 90);
+            doNothing().doThrow(new SQLException("primary changed", "08006")).when(connection).validatePrimaryStandbyIdentity(offset);
             source.execute(context, new DamengPartition("dm"), offset);
             assertThat(failure.get()).hasMessageContaining("primary changed");
-            verify(connection, times(1)).validatePrimaryStandbyIdentity(offset);
+            verify(connection, times(2)).validatePrimaryStandbyIdentity(offset);
             verify(connection, never()).startLogMining(anyLong(), anyLong(), anyBoolean());
             assertThat(offset.getLsn()).isEqualTo(90);
         }
