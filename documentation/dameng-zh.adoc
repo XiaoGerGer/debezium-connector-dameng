@@ -750,9 +750,17 @@ Connector 只读取归档 REDO，未归档尾部会增加延迟。LSN 是日志�
 文件预算包含已扫描部分和预分配空间，不等于实际 I/O 或堆占用。单文件、共享边界和事务重建可以超出预算；到归档尾部立即处理可读范围，不等凑满预算。
 所选文件 LEN 缺失或非正值时停止，可核查归档视图或显式使用 fixed。归档缺口、混入其他来源或重叠异常同样停止。
 
-未完成事务固定安全重放起点。每轮有新的安全归档进度且存在遗留事务时，Connector 主动从该位置到本轮新上界完整重读，在读取前释放旧事务缓存并重建，排除已回滚行，再按提交顺序发布。
+未完成事务固定安全重放起点。默认策略 `log.mining.transaction.strategy=reread` 在每轮有新的安全归档进度且存在遗留事务时，Connector 主动从该位置到本轮新上界完整重读，在读取前释放旧事务缓存并重建，排除已回滚行，再按提交顺序发布。
 新上界始终从上次扫描位置向前选择，历史重读不受新增归档预算截断；没有新进度时等待。长事务会增加重复挖掘开销。
 支持 SAVEPOINT 的有效结果恢复。长事务落盘后仍依赖旧归档，必须保留到安全重放位置推进。
+
+`log.mining.transaction.strategy=incremental` 可用于单机和单实例成员组成的 Data Watch 物理主备（`N_EP=1`）。运行中的任务保存未提交事务，下个窗口从上次扫描位置之后开始，使用 redo 的回滚标记处理保存点和整笔回滚。
+通过 `SELECT ID_CODE;` 核对完整构建号。主备长事务、保存点回滚、重启和切换覆盖 `03134284194-20240621-232765-20108` 与 `03134284194-20260521-328319-20108`。打包 Kafka Connect worker 以及旧主故障后重新作为采集备库加入的场景在 rev328319 上验证。
+适用工作负载为原生模式（`COMPATIBLE_MODE=0`、`RLOG_APPEND_LOGIC=2`）下的普通本地 INSERT、UPDATE、DELETE。XA 使用默认策略。DMDSC 不在连接器支持的拓扑范围内。
+主备部署在 `database.hosts` 填写两个成员地址，通过 `database.capture.role=primary` 或 `standby` 选择采集端。两种角色均须能读取当前主库的 `V$RECV_ROLLBACK_TRX`。
+已有主备任务可保留 Connector 名称、offset、schema history 和覆盖该 offset 的归档，将策略从 `reread` 改为 `incremental` 后重启任务。
+角色切换或实例重启后，任务按重试配置从持久化安全位点重放，并核对数据库家族、主库打开历史和归档连续性。备库采集还会核对主备两端的主库历史，并以备库已经回放的位置限制扫描上界。
+只有 redo 的真实 START 与恢复视图中的 `TRX_ID`、`BEGIN_LSN` 都匹配时，连接器才按崩溃回滚处理。重复重启使证据消失时，该事务可能继续固定安全位点，其他已提交事务仍可投递。保留安全位点之后的全部归档。
 
 旧 adaptive 模式已删除。升级前移除 `log.mining.window.adaptive.enabled`、`log.mining.batch.size.min`、`log.mining.batch.size.max`、`log.mining.window.target.ms`，否则配置校验失败。
 要保留固定窗口，显式设置 `log.mining.window.strategy=fixed`。
@@ -1232,6 +1240,7 @@ Connector 参数、Worker 参数和数据库参数是三层不同配置，例如
 |参数 |默认值 |用途与限制
 |`query.fetch.size` |`2000` |LogMiner JDBC 每次批量获取的行数提示，不是 LSN 窗口或业务事务大小。
 |`log.mining.batch.size` |`1000` |fixed 模式的前进 LSN 跨度；不是行数，在 archive_bytes 模式下不参与选窗。
+|`log.mining.transaction.strategy` |`reread` |reread 重建未完成事务。incremental 保留事务缓存，仅扫描新窗口，支持经验证的单机和物理主备。
 |`log.mining.window.strategy` |`archive_bytes` |archive_bytes 文件字节预算选窗；fixed 固定 LSN。只支持这两种策略。
 |`log.mining.window.max.bytes` |`67108864` |archive_bytes 的完整文件 LEN 软预算，64 MiB；不是内存限制，不截断历史重建，单文件/共享边界可超出。
 |`log.mining.buffer.type` |`memory` |memory 仅使用内存，超限停止；hybrid 内存不足时落盘。两者都保留事务缓冲和恢复语义。
