@@ -30,7 +30,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.zip.ZipInputStream;
@@ -51,7 +53,10 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
@@ -68,9 +73,9 @@ import jdk.management.jfr.FlightRecorderMXBean;
  * compiled from test sources in this checkout. An external broker/JAR can still be
  * selected explicitly for comparisons. This is not a machine-independent throughput SLA.
  */
-@EnabledIf("enabled")
 class DamengDatagenPerformanceIT {
     private boolean archiveBenchmark;
+    private String longTransactionStrategy;
     private long[] arrivalTimes;
     private final List<String> deliveredTransactions = new ArrayList<>();
     private final List<Integer> transactionStarts = new ArrayList<>();
@@ -142,6 +147,7 @@ class DamengDatagenPerformanceIT {
     Path temporaryDirectory;
 
     @Test
+    @EnabledIf("enabled")
     @Timeout(value = 15, unit = TimeUnit.MINUTES)
     void shouldMeasureBoundedWideTableWorkloadThroughKafka() throws Exception {
         assumeTrue(System.getProperty("dameng.hostname") == null, "Performance probe owns its database");
@@ -353,6 +359,205 @@ class DamengDatagenPerformanceIT {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "reread", "incremental" })
+    @EnabledIfSystemProperty(named = "dameng.perf.long.transaction", matches = "true")
+    void shouldMeasureLongTransactionWithConcurrentShortCommits(String strategy) throws Exception {
+        assertThat(System.getProperty("dameng.hostname")).as("fault and workload fixtures require an owned database").isNull();
+        assertThat(System.getProperty("dameng.perf.bootstrap.servers")).as("long transaction benchmark uses a disposable broker").isNull();
+        final int rate = Integer.getInteger("dameng.perf.short.tps", 0);
+        final int seconds = Integer.getInteger("dameng.perf.long.seconds", 10800);
+        final int backlog = Integer.getInteger("dameng.perf.initial.backlog", 2000);
+        assertThat(rate).as("set dameng.perf.short.tps to the target short transaction rate").isPositive();
+        assertThat(seconds).isPositive();
+        assertThat(backlog).isPositive();
+        final int total = Math.addExact(backlog, Math.multiplyExact(seconds, rate));
+        final Path output = Files.createDirectories(directory.resolve(strategy));
+        initialFree = minimumFree = Files.getFileStore(disk).getUsableSpace();
+        longTransactionStrategy = strategy;
+        final var stats = new StringBuilder("elapsed_ms,committed_short,delivered_short,archived_lsn,scanned_lsn,replay_lsn,reconstructions,cache_bytes,spill_bytes\n");
+        final var committed = new AtomicInteger(backlog);
+        try {
+            final String bootstrap = bootstrapServers();
+            DamengTestDatabase.start();
+            try (var db = open(); var sql = db.createStatement(); var admin = Admin.create(Map.of("bootstrap.servers", bootstrap))) {
+                sql.execute("CREATE SCHEMA BIZ AUTHORIZATION SYSDBA");
+                sql.execute("CREATE TABLE BIZ.BSEG (ID INT PRIMARY KEY, VAL VARCHAR(80))");
+                createTopics(admin);
+                startWorker(bootstrap);
+                registerConnector(bootstrap);
+                final var metric = new ObjectName("debezium.dameng:type=connector-metrics,context=streaming,server=" + prefix);
+                try (var jmx = JMXConnectorFactory.connect(new JMXServiceURL("service:jmx:rmi:///jndi/rmi://127.0.0.1:" + jmxPort + "/jmxrmi"));
+                        var consumer = new KafkaConsumer<String, String>(Map.of("bootstrap.servers", bootstrap, "enable.auto.commit", "false",
+                                "auto.offset.reset", "earliest"), new StringDeserializer(), new StringDeserializer())) {
+                    final var mbeans = jmx.getMBeanServerConnection();
+                    consumer.assign(List.of(new TopicPartition(topic, 0)));
+                    consumer.seekToBeginning(consumer.assignment());
+                    Awaitility.await("streaming after snapshot").atMost(Duration.ofMinutes(2))
+                            .until(() -> mbeans.isRegistered(metric) && Boolean.TRUE.equals(mbeans.getAttribute(metric, "Connected")));
+                    // Keep the already-established snapshot baseline while seeding real committed backlog.
+                    worker.getDockerClient().pauseContainerCmd(worker.getContainerId()).exec();
+                    try (var seed = db.prepareStatement("INSERT INTO BIZ.BSEG VALUES(?,'short')")) {
+                        db.setAutoCommit(true);
+                        for (int id = 1; id <= backlog; id++) {
+                            seed.setInt(1, id);
+                            seed.executeUpdate();
+                        }
+                    }
+                    finally {
+                        worker.getDockerClient().unpauseContainerCmd(worker.getContainerId()).exec();
+                    }
+                    final long beforeLong;
+                    try (var rows = sql.executeQuery("SELECT CUR_LSN FROM V$RLOG")) {
+                        assertThat(rows.next()).isTrue();
+                        beforeLong = rows.getLong(1);
+                    }
+                    started = System.nanoTime();
+                    long caughtUp = -1;
+                    long nextSample = started;
+                    long peakSpill = 0;
+                    long peakMemory = 0;
+                    long inputMillis;
+                    int lastShort = 0;
+                    boolean longDelivered = false;
+                    final var pool = Executors.newSingleThreadExecutor();
+                    try {
+                        final var writer = pool.submit(() -> generateLongWorkload(rate, backlog, total, committed));
+                        try {
+                            final long deadline = started + Duration.ofSeconds(seconds + Long.getLong("dameng.perf.drain.seconds", 240L)).toNanos();
+                            while (System.nanoTime() < deadline && !longDelivered) {
+                                if (writer.isDone()) {
+                                    writer.get();
+                                }
+                                for (var record : consumer.poll(Duration.ofMillis(100))) {
+                                    assertThat(longDelivered).as("no records after the final commit").isFalse();
+                                    final var change = JSON.readTree(record.value());
+                                    assertThat(change.path("op").asText()).isEqualTo("c");
+                                    final int id = change.path("after").path("ID").intValue();
+                                    if (id == 0) {
+                                        assertThat(lastShort).isEqualTo(total);
+                                        assertThat(longDelivered).isFalse();
+                                        longDelivered = true;
+                                    }
+                                    else {
+                                        assertThat(id).as("no gaps, duplicates, or rolled-back operations").isEqualTo(lastShort + 1);
+                                        lastShort = id;
+                                    }
+                                }
+                                if (caughtUp < 0 && lastShort >= committed.get() && !writer.isDone()) {
+                                    caughtUp = millis(System.nanoTime() - started);
+                                }
+                                if (System.nanoTime() >= nextSample) {
+                                    stats.append(millis(System.nanoTime() - started)).append(',').append(committed.get()).append(',').append(lastShort);
+                                    for (var field : List.of("LatestArchivedLsn", "ScannedUpperLsn", "OldestReplayLsn", "ReconstructionSessions",
+                                            "TransactionBufferMemoryBytes", "TransactionBufferDiskBytes")) {
+                                        final long value = ((Number) mbeans.getAttribute(metric, field)).longValue();
+                                        stats.append(',').append(value);
+                                        if (field.equals("TransactionBufferDiskBytes")) {
+                                            peakSpill = Math.max(peakSpill, value);
+                                        }
+                                        if (field.equals("TransactionBufferMemoryBytes")) {
+                                            peakMemory = Math.max(peakMemory, value);
+                                        }
+                                    }
+                                    stats.append('\n');
+                                    guardDisk();
+                                    nextSample = System.nanoTime() + Duration.ofSeconds(1).toNanos();
+                                }
+                            }
+                            assertThat(longDelivered).isTrue();
+                            inputMillis = writer.get(10, TimeUnit.SECONDS);
+                        }
+                        finally {
+                            writer.cancel(true);
+                        }
+                    }
+                    finally {
+                        pool.shutdownNow();
+                    }
+                    Awaitility.await("safe replay LSN advances after the held transaction finishes").atMost(Duration.ofMinutes(1))
+                            .until(() -> ((Number) mbeans.getAttribute(metric, "OldestReplayLsn")).longValue() > beforeLong);
+                    final long observedCatchUp = caughtUp;
+                    note("strategy=" + strategy + " targetShortTps=" + rate + " generatedShortTps=" + (1000.0 * (total - backlog) / inputMillis)
+                            + " initialBacklog=" + backlog + " catchUpMillis=" + observedCatchUp + " inputMillis=" + inputMillis
+                            + " totalDelivered=" + (lastShort + 1) + " sampledPeakCacheBytes=" + peakMemory + " sampledPeakSpillBytes=" + peakSpill);
+                    assertThat(peakSpill).as("the workload exercised real disk spill").isPositive();
+                    assertThat(inputMillis).as("requested target input rate was sustained within 5%%").isLessThanOrEqualTo(seconds * 1050L);
+                    if ("incremental".equals(strategy)) {
+                        assertThat(observedCatchUp).as("backlog caught up while the long transaction was open").isGreaterThanOrEqualTo(0);
+                        assertThat(((Number) mbeans.getAttribute(metric, "ReconstructionSessions")).longValue()).isZero();
+                    }
+                    worker.copyFileFromContainer("/tmp/archive-benchmark-jdbc.csv", output.resolve("jdbc-sessions.csv").toString());
+                    final var lines = Files.readAllLines(output.resolve("jdbc-sessions.csv"));
+                    final long[] durations = new long[lines.size() - 1];
+                    long previousEnd = -1;
+                    for (int i = 1; i < lines.size(); i++) {
+                        final String[] columns = lines.get(i).split(",");
+                        if ("incremental".equals(strategy)) {
+                            assertThat(Long.parseLong(columns[1])).as("successive real LogMiner sessions must advance").isGreaterThan(previousEnd);
+                        }
+                        previousEnd = Long.parseLong(columns[2]);
+                        // read_decode_buffer_ns already includes ResultSet.next().
+                        for (int j : List.of(5, 6, 7, 10, 11)) {
+                            durations[i - 1] += Long.parseLong(columns[j]);
+                        }
+                        durations[i - 1] = millis(durations[i - 1]);
+                    }
+                    note("miningSessionMillis=" + quantiles(durations, durations.length));
+                    try (var rows = sql.executeQuery("SELECT COUNT(*) FROM BIZ.BSEG")) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getLong(1)).isEqualTo(total + 1L);
+                    }
+                }
+            }
+        }
+        finally {
+            try {
+                if (worker != null) {
+                    Files.writeString(output.resolve("worker.log"), worker.getLogs());
+                    worker.stop();
+                }
+            }
+            finally {
+                DamengTestDatabase.stop();
+                if (broker != null) {
+                    broker.stop();
+                }
+                Files.writeString(output.resolve("samples.csv"), stats);
+                Files.writeString(output.resolve("summary.txt"), evidence);
+            }
+        }
+    }
+
+    private long generateLongWorkload(int rate, int backlog, int total, AtomicInteger committed) throws Exception {
+        try (var held = open();
+                var shortWriter = open();
+                var statement = held.createStatement();
+                var insert = shortWriter.prepareStatement("INSERT INTO BIZ.BSEG VALUES(?,'short')")) {
+            held.setAutoCommit(false);
+            shortWriter.setAutoCommit(true);
+            statement.executeUpdate("INSERT INTO BIZ.BSEG VALUES(0,'long')");
+            java.sql.Savepoint pending = null;
+            for (int i = backlog + 1; i <= total; i++) {
+                if ((i - backlog - 1L) % (10L * rate) == 0) {
+                    if (pending != null) {
+                        held.rollback(pending);
+                    }
+                    pending = held.setSavepoint("HOLD_FOR_MINING");
+                    statement.executeUpdate("INSERT INTO BIZ.BSEG SELECT -LEVEL, RPAD('discard',80,'x') FROM DUAL CONNECT BY LEVEL<=2048");
+                }
+                insert.setInt(1, i);
+                insert.executeUpdate();
+                committed.set(i);
+                final long due = started + TimeUnit.SECONDS.toNanos(i - (long) backlog) / rate;
+                TimeUnit.NANOSECONDS.sleep(Math.max(0, due - System.nanoTime()));
+            }
+            held.rollback(pending);
+            held.commit();
+            return millis(System.nanoTime() - started);
+        }
+    }
+
     private Path generatorConfig(int initial, int large, int small, int interval, int cycles) throws Exception {
         final var properties = new Properties();
         properties.setProperty("database.hostname", DamengTestDatabase.hostname());
@@ -525,7 +730,7 @@ class DamengDatagenPerformanceIT {
             final var digest = MessageDigest.getInstance("SHA-256");
             assertThat(digest.digest(Files.readAllBytes(packaged))).isEqualTo(digest.digest(Files.readAllBytes(build.resolve(module))));
             note("moduleSha256=" + HexFormat.of().formatHex(digest.digest(Files.readAllBytes(packaged))));
-            if (archiveBenchmark) {
+            if (archiveBenchmark || longTransactionStrategy != null) {
                 ArchiveBenchmarkInstrumentation.instrumentPlugin(packaged);
                 note("benchmarkJdbcInstrumentation=true instrumentedModuleSha256="
                         + HexFormat.of().formatHex(digest.digest(Files.readAllBytes(packaged))));
@@ -623,6 +828,11 @@ class DamengDatagenPerformanceIT {
         if (archiveBenchmark) {
             config.put("log.mining.buffer.spill.max.bytes", "17179869184");
             note("benchmarkTransactionSpillMaxBytes=17179869184");
+        }
+        if (longTransactionStrategy != null) {
+            config.put("log.mining.transaction.strategy", longTransactionStrategy);
+            config.put("log.mining.buffer.type", "hybrid");
+            config.put("log.mining.buffer.memory.bytes", System.getProperty("dameng.perf.buffer.memory.bytes", "262144"));
         }
         // Only pass the retired setting when explicitly requested for compatibility regression.
         final var legacyBudget = System.getProperty("dameng.perf.buffer.max.bytes");

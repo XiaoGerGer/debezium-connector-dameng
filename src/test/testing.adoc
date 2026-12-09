@@ -1167,6 +1167,32 @@ It separates C getData wall/caller-CPU time, result-queue polling sleeps, transa
 sampled string-conversion time, and END wall/caller-CPU time.
 The probe's instrumentation overhead limits interpretation; parameter effects were confirmed in a separate run without the probe.
 
+== Incremental long-transaction comparison
+
+Run the paired smoke workload with JDK 25, a local rev328319 database image and the `apache/kafka:3.9.1` image.
+Each strategy gets a fresh standalone database, broker and distributed worker. The packaged plugin includes the JDBC driver selected by Maven.
+The benchmark instruments mining JDBC calls in its test copy of the plugin to record actual session ranges and timings.
+
+[source,bash]
+----
+./mvnw verify -Pdameng-tests,assembly \
+  -Dit.test='DamengDatagenPerformanceIT#shouldMeasureLongTransactionWithConcurrentShortCommits' \
+  -Ddameng.image=dm8:dm8_20261021_rev328319_x86_kylin10_64 \
+  -Ddameng.perf.long.transaction=true -Ddameng.perf.long.seconds=30 \
+  -Ddameng.perf.short.tps=12 -Ddameng.perf.initial.backlog=40 \
+  -Ddameng.perf.disk.path="$PWD"
+----
+
+For the three-hour run set `dameng.perf.long.seconds=10800`, `dameng.perf.short.tps` to the measured production short-transaction rate,
+and `dameng.perf.initial.backlog` to the starting number of committed short transactions.
+The two strategies run sequentially, each for the requested duration plus provisioning and draining.
+The long transaction periodically writes 2,048 rows after a savepoint, leaves them available for mining, and undoes them before commit.
+The consumer validates all short commits in order and the surviving long-transaction record.
+
+Each strategy writes `jdbc-sessions.csv`, `samples.csv`, `summary.txt` and the worker log to a subdirectory of
+`target/dameng-datagen-performance`. The files record session ranges and P50/P95 mining durations, input and delivery counts, catch-up time,
+cache and spill samples, and the archived, scanned and safe replay LSNs. Use `dameng.perf.directory` for separate comparison runs.
+
 == BSEG generator performance probe
 
 `DamengDatagenPerformanceIT` starts a test-owned DM database and an independent Kafka Connect worker with the current plugin.
