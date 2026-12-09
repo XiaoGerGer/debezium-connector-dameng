@@ -33,6 +33,7 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -60,6 +61,72 @@ class DamengKafkaConnectIT {
     private final Map<EventPosition, String> deliveredChanges = new HashMap<>();
     private int repeatedDeliveries;
     private long latestCommitLsn;
+
+    @Test
+    void shouldResumeIncrementalPrimaryCaptureAfterWorkerKillAndDatabaseTakeover() throws Exception {
+        try (var pair = new DamengPrimaryStandbyEnvironment();
+                var environment = new DamengKafkaConnectEnvironment(1, pair.network())) {
+            pair.start();
+            environment.startKafka();
+            try (var consumer = consumer(environment, topic)) {
+                final JsonNode oldOffset;
+                final long victimXid;
+                try (var writer = pair.primaryConnection(); var victim = pair.primaryConnection()) {
+                    writer.setAutoCommit(false);
+                    victim.setAutoCommit(false);
+                    execute(writer, "CREATE TABLE " + qualifiedTable() + " (ID INT PRIMARY KEY, LABEL VARCHAR(100))");
+                    insert(writer, 1, "snapshot");
+                    writer.commit();
+                    registerConnector(environment, Map.of("database.hosts", pair.internalEndpoints(),
+                            "database.password", DamengPrimaryStandbyEnvironment.PASSWORD, "log.mining.transaction.strategy", "incremental",
+                            "retriable.restart.connector.wait.ms", "1000"));
+                    awaitRunning(environment);
+                    awaitChanges(consumer, true, change("r", 1, null, "snapshot"));
+
+                    insert(victim, 99, "uncommitted at crash");
+                    victimXid = scalar(victim, "SELECT TRX_ID FROM V$SESSIONS WHERE SESS_ID=SESSID()");
+                    insert(writer, 2, "before worker kill");
+                    writer.commit();
+                    awaitChanges(consumer, false, change("c", 2, null, "before worker kill"));
+                    oldOffset = awaitKafkaOffset(environment, latestCommitLsn);
+                    assertThat(oldOffset.path("lsn").asLong()).isLessThan(latestCommitLsn);
+                    assertThat(oldOffset.path("primary_open_guid").asText()).isNotBlank();
+                    assertThat(oldOffset.path("permanent_magic").asLong()).isNotZero();
+
+                    environment.killWorker();
+                    insert(writer, 3, "committed with worker offline");
+                    writer.commit();
+                    try (var standby = pair.connection(1)) {
+                        Awaitility.await("the standby applied the offline commit before the primary fails").atMost(TIMEOUT)
+                                .until(() -> scalar(standby, "SELECT COUNT(*) FROM " + qualifiedTable() + " WHERE ID=3") == 1);
+                    }
+                    pair.killPrimaryAndTakeover();
+                }
+                try (var successor = pair.primaryConnection()) {
+                    final long victimStart = scalar(successor, "SELECT BEGIN_LSN FROM V$RECV_ROLLBACK_TRX WHERE TRX_ID=" + victimXid);
+                    assertThat(victimStart).isGreaterThanOrEqualTo(oldOffset.path("lsn").asLong());
+                    assertThat(scalar(successor, "SELECT COUNT(*) FROM " + qualifiedTable() + " WHERE ID=3")).isOne();
+                    assertThat(scalar(successor, "SELECT COUNT(*) FROM " + qualifiedTable() + " WHERE ID=99")).isZero();
+                    insert(successor, 4, "on successor");
+                    environment.startWorker();
+                    awaitRunning(environment);
+                    awaitChanges(consumer, false, change("c", 3, null, "committed with worker offline"), change("c", 4, null, "on successor"));
+                    insert(successor, 5, "after recovery sample");
+                    awaitChanges(consumer, false, change("c", 5, null, "after recovery sample"));
+                    awaitFreshHeartbeat(environment);
+                    stopTask(environment);
+                    final var newOffset = latestStoppedOffset(environment, latestCommitLsn);
+                    assertThat(newOffset.path("lsn").asLong()).as("the recovered transaction no longer pins replay").isGreaterThan(victimStart);
+                    assertThat(newOffset.path("permanent_magic")).isEqualTo(oldOffset.path("permanent_magic"));
+                    assertThat(newOffset.path("primary_open_guid").asText()).isNotBlank().isNotEqualTo(oldOffset.path("primary_open_guid").asText());
+                    assertThat(newOffset.path("database_magic")).isNotEqualTo(oldOffset.path("database_magic"));
+                    LoggerFactory.getLogger(getClass()).info("Kafka takeover verified: xid={}, beginLsn={}, oldOffset={}, newOffset={}",
+                            victimXid, victimStart, oldOffset, newOffset);
+                    assertOnlyKnownReplays(consumer);
+                }
+            }
+        }
+    }
 
     @Test
     void shouldRecoverPackagedConnectorAfterTaskRestartAndWorkerKill() throws Exception {

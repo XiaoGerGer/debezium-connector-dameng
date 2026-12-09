@@ -33,7 +33,7 @@ import org.testcontainers.utility.MountableFile;
  */
 final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
     static final String USER = "SYSDBA";
-    static final String PASSWORD = "SYSDBA001";
+    static final String PASSWORD = "DbzSysdba001";
     private static final String BIN = "/opt/dmdbms/bin";
     private static final String DATA = "/opt/dmdbms/data/DAMENG";
     private static final String INI = DATA + "/dm.ini";
@@ -60,7 +60,7 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
                 final var container = new GenericContainer<>(DockerImageName.parse(
                         System.getProperty("dameng.image",
                                 "dameng:8.1.3.162-20240621-rev232765")))
-                        .withNetwork(network).withExposedPorts(5236)
+                        .withNetwork(network).withNetworkAliases("dameng-" + i).withExposedPorts(5236)
                         // Own initialization and dmserver lifecycle; bypass the vendor single-node entrypoint.
                         .withCreateContainerCmdModifier(command -> command.withEntrypoint("sleep"))
                         .withCommand("infinity")
@@ -69,7 +69,7 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
                 nodes.add(container);
                 container.start();
                 command(i, "cd " + BIN + " && ./dminit PATH=/opt/dmdbms/data DB_NAME=DAMENG INSTANCE_NAME=" + instanceNames[i]
-                        + " SYSDBA_PWD=" + PASSWORD + " PAGE_SIZE=8 CASE_SENSITIVE=1 UNICODE_FLAG=1 LOG_SIZE=256");
+                        + " SYSDBA_PWD=" + PASSWORD + " SYSAUDITOR_PWD=" + PASSWORD + " PAGE_SIZE=8 CASE_SENSITIVE=1 UNICODE_FLAG=1 LOG_SIZE=256");
                 startServer(i, false);
                 awaitConnection(i);
                 sql(i, "SHUTDOWN NORMAL");
@@ -257,6 +257,14 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
         return output;
     }
 
+    Network network() {
+        return network;
+    }
+
+    String internalEndpoints() {
+        return "dameng-0:5236,dameng-1:5236";
+    }
+
     String endpoints() {
         return endpoint(0) + "," + endpoint(1);
     }
@@ -277,7 +285,11 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
         final int standby = 1 - primary;
         sql(standby, "SHUTDOWN NORMAL");
         awaitServerStopped(standby);
-        startServer(standby, true);
+        startStandby();
+    }
+
+    void startStandby() throws Exception {
+        startServer(1 - primary, true);
         awaitRoles();
     }
 
