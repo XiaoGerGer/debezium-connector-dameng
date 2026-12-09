@@ -25,6 +25,36 @@ class DamengOffsetContextTest {
     private final DamengConnectorConfig config = new DamengConnectorConfig(DamengTestConfiguration.configuration().build());
 
     @Test
+    void shouldAcceptANewerStartupAtTaskStartAndRejectSourceDiscontinuities() {
+        var offset = loadPosition(Map.of("lsn", 100L, "database_magic", 11L));
+        offset.acceptRecoveryGeneration(new DamengRecoveryState.Generation(11, 2));
+        offset = new DamengOffsetContext.Loader(config).load(offset.getOffset());
+        offset.acceptRecoveryGeneration(new DamengRecoveryState.Generation(11, 2));
+        offset.acceptRecoveryGeneration(new DamengRecoveryState.Generation(11, 3));
+        final var restarted = new DamengOffsetContext.Loader(config).load(offset.getOffset());
+        assertThatThrownBy(() -> restarted.acceptRecoveryGeneration(new DamengRecoveryState.Generation(11, 2)))
+                .isInstanceOf(ConnectException.class).hasMessageContaining("STARTUP_COUNT");
+        assertThatThrownBy(() -> restarted.acceptRecoveryGeneration(new DamengRecoveryState.Generation(22, 4)))
+                .isInstanceOf(ConnectException.class).hasMessageContaining("magic");
+        assertThat(restarted.getOffset().get("startup_count")).isEqualTo(3L);
+        assertThat(restarted.getDatabaseMagic()).isEqualTo(11L);
+        assertThat(restarted.getLsn()).isEqualTo(100);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "-1", "0", "3.2", "bogus" })
+    void shouldRejectInvalidStoredStartupCount(String count) {
+        assertThatThrownBy(() -> loadPosition(Map.of("lsn", 100L, "database_magic", 11L, "startup_count", count)))
+                .isInstanceOf(ConnectException.class).hasMessageContaining("startup_count");
+    }
+
+    @Test
+    void shouldRetainTheStartupCountAcrossRepeatedTaskRestarts() {
+        final var stored = loadPosition(Map.of("lsn", 100L, "database_magic", 11L, "startup_count", "3"));
+        assertThat(stored.getOffset().get("startup_count")).isEqualTo(3L);
+    }
+
+    @Test
     void shouldRejectResumingAPrimaryStandbyOffsetOnAStandaloneDatabase() {
         final var config = new DamengConnectorConfig(DamengTestConfiguration.configuration().build());
         final var offset = new DamengOffsetContext(config, 100);

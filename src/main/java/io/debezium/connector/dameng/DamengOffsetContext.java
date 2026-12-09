@@ -25,6 +25,7 @@ import io.debezium.relational.TableId;
 import io.debezium.spi.schema.DataCollectionId;
 
 public final class DamengOffsetContext extends CommonOffsetContext<SourceInfo> {
+    private static final String STARTUP_COUNT_KEY = "startup_count";
     public static final String DATABASE_MAGIC_KEY = "database_magic";
     public static final String MINING_TRANSACTION_ID_KEY = "mining_transaction_id";
     public static final String PERMANENT_MAGIC_KEY = "permanent_magic";
@@ -36,6 +37,7 @@ public final class DamengOffsetContext extends CommonOffsetContext<SourceInfo> {
     private final TransactionContext transactionContext;
     private IncrementalSnapshotContext<TableId> incrementalSnapshotContext = new SignalBasedIncrementalSnapshotContext<>(false);
     private Long databaseMagic;
+    private Long startupCount;
     private Long permanentMagic;
     private String primaryOpenGuid;
     private String compatibilitySignature;
@@ -82,6 +84,9 @@ public final class DamengOffsetContext extends CommonOffsetContext<SourceInfo> {
         result.put(SourceInfo.EVENT_SERIAL_NO_KEY, sourceInfo.getEventSerialNo());
         if (databaseMagic != null) {
             result.put(DATABASE_MAGIC_KEY, databaseMagic);
+        }
+        if (startupCount != null) {
+            result.put(STARTUP_COUNT_KEY, startupCount);
         }
         if (permanentMagic != null) {
             result.put(PERMANENT_MAGIC_KEY, permanentMagic);
@@ -150,6 +155,15 @@ public final class DamengOffsetContext extends CommonOffsetContext<SourceInfo> {
                     + "; use a new connector identity and snapshot after recreating or replacing the database");
         }
         databaseMagic = currentDatabaseMagic;
+    }
+
+    void acceptRecoveryGeneration(DamengRecoveryState.Generation current) {
+        if (startupCount != null && current.startupCount() < startupCount) {
+            throw new ConnectException("Dameng STARTUP_COUNT decreased from " + startupCount + " to " + current.startupCount()
+                    + "; the stored offset cannot be resumed on this source");
+        }
+        validateDatabaseMagic(current.databaseMagic());
+        startupCount = current.startupCount();
     }
 
     public void validatePrimaryStandbyIdentity(DamengDatabaseIdentity identity) {
@@ -237,6 +251,17 @@ public final class DamengOffsetContext extends CommonOffsetContext<SourceInfo> {
                     config.shouldProvideTransactionMetadata() ? TransactionContext.load(offset) : new TransactionContext());
             if (offset.get(DATABASE_MAGIC_KEY) != null) {
                 context.databaseMagic = number(offset.get(DATABASE_MAGIC_KEY));
+            }
+            if (offset.containsKey(STARTUP_COUNT_KEY)) {
+                try {
+                    context.startupCount = Long.parseLong(String.valueOf(offset.get(STARTUP_COUNT_KEY)));
+                }
+                catch (NumberFormatException e) {
+                    throw new ConnectException("Invalid Dameng startup_count in stored offset", e);
+                }
+                if (context.startupCount <= 0 || context.databaseMagic == null) {
+                    throw new ConnectException("Dameng startup_count requires a positive count and database_magic in stored offset");
+                }
             }
             if (offset.get(PERMANENT_MAGIC_KEY) != null) {
                 context.permanentMagic = number(offset.get(PERMANENT_MAGIC_KEY));

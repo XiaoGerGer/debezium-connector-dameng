@@ -9,11 +9,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -25,23 +27,166 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.apache.kafka.connect.errors.ConnectException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import io.debezium.connector.dameng.DamengConnection.ArchiveLogFile;
+import io.debezium.connector.dameng.logminer.LogMinerRow;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection.ResultSetConsumer;
+import io.debezium.jdbc.JdbcConnection.ResultSetMapper;
 import io.debezium.jdbc.JdbcConnection.StatementPreparer;
 import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
 
 class DamengConnectionTest {
+    @Test
+    void shouldDiscardAnUnstableSampleAndKeepTheStoredGeneration() throws SQLException {
+        final var generations = new long[]{ 2, 3, 3, 3, 3, 4 };
+        final var connection = recoveryConnection(mock(ResultSet.class), generations);
+        final var offset = recoveryOffset();
+        assertThatThrownBy(() -> connection.readRecoveryState(offset, 8192, 10))
+                .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("08006"));
+        assertThat(offset.getOffset()).doesNotContainKey("startup_count");
+        final var current = connection.readRecoveryState(offset, 8192, 10);
+        connection.validateRecoveryGeneration(current);
+        assertThat(offset.getOffset().get("startup_count")).isEqualTo(3L);
+        assertThatThrownBy(() -> connection.validateRecoveryGeneration(current))
+                .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("08006"));
+    }
+
+    @Test
+    void shouldFailPermanentlyOnGenerationRegressionOrAReplacedDatabase() throws SQLException {
+        final var connection = recoveryConnection(mock(ResultSet.class), 3, 3, 2);
+        final var state = connection.readRecoveryState(recoveryOffset(), 8192, 10);
+        assertThatThrownBy(() -> connection.validateRecoveryGeneration(state)).isInstanceOf(ConnectException.class).hasMessageContaining("STARTUP_COUNT");
+        final var replaced = recoveryGeneration(4);
+        when(replaced.getLong(1)).thenReturn(22L);
+        doAnswer(invocation -> invocation.<ResultSetMapper<Object>> getArgument(1).apply(replaced)).when(connection).queryAndMap(contains("GV$INSTANCE"), any());
+        assertThatThrownBy(() -> connection.validateRecoveryGeneration(state)).isInstanceOf(ConnectException.class).hasMessageContaining("DB_MAGIC");
+    }
+
+    @Test
+    void shouldResampleAfterASessionChangeDuringSamplingButAcceptReconnectsAtWindowBoundaries() throws SQLException {
+        final var connection = recoveryConnection(mock(ResultSet.class), 3);
+        final var offset = recoveryOffset();
+        doReturn(mock(Connection.class), mock(Connection.class)).when(connection).connection();
+        assertThatThrownBy(() -> connection.readRecoveryState(offset, 8192, 10))
+                .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("08006"));
+        assertThat(offset.getOffset()).doesNotContainKey("startup_count");
+        final var state = connection.readRecoveryState(offset, 8192, 10);
+        doReturn(mock(Connection.class)).when(connection).connection();
+        connection.validateRecoveryGeneration(state);
+        assertThat(offset.getOffset().get("startup_count")).isEqualTo(3L);
+    }
+
+    @Test
+    void shouldRequireCompleteDatabaseStartupInformationForRecovery() throws SQLException {
+        final var generation = recoveryGeneration(2);
+        when(generation.getTimestamp(6)).thenReturn(null);
+        final var connection = recoveryConnection(mock(ResultSet.class), 2);
+        doAnswer(invocation -> invocation.<ResultSetMapper<Object>> getArgument(1).apply(generation)).when(connection).queryAndMap(contains("GV$INSTANCE"), any());
+        assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).isInstanceOf(SQLException.class).hasMessageContaining("LAST_STARTUP_TIME");
+    }
+
+    @Test
+    void shouldPropagateViewFailureAndTreatSuccessfulEmptyAndInvalidResultsDifferently() throws SQLException {
+        final var rows = mock(ResultSet.class);
+        final var connection = recoveryConnection(rows, 2);
+        final var offset = recoveryOffset();
+        final var denied = new SQLException("Permission denied", "42000");
+        when(rows.next()).thenThrow(denied);
+        assertThatThrownBy(() -> connection.readRecoveryState(offset, 8192, 10)).isSameAs(denied);
+        assertThat(offset.getOffset()).doesNotContainKey("startup_count");
+        reset(rows);
+        when(rows.next()).thenReturn(true, false);
+        assertThatThrownBy(() -> connection.readRecoveryState(offset, 8192, 10)).isInstanceOf(SQLException.class).hasMessageContaining("TRX_ID");
+        assertThat(offset.getOffset()).doesNotContainKey("startup_count");
+        assertThat(connection.readRecoveryState(offset, 8192, 10).reservedBytes()).isZero();
+        assertThat(offset.getOffset().get("startup_count")).isEqualTo(2L);
+    }
+
+    @Test
+    void shouldReserveBoundedMemoryAndUseOnlyAdmittedPositiveKeys() throws SQLException {
+        final var rows = mock(ResultSet.class);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getLong(1)).thenReturn(12075L, 12076L);
+        when(rows.getLong(2)).thenReturn(100L, 105L);
+        final var state = recoveryConnection(rows, 2).readRecoveryState(recoveryOffset(), 8192, 1);
+        assertThat(state.reservedBytes()).isBetween(1L, 4096L);
+        assertThat(state.skip(new LogMinerRow(100, 0, 0, "2F2B", 6, 0, null, null, null, null, "1", 0, 0, null))).isTrue();
+        assertThat(state.skip(new LogMinerRow(105, 0, 0, "2F2C", 6, 0, null, null, null, null, "1", 0, 0, null))).isFalse();
+    }
+
+    @Test
+    void shouldMatchAllRawXidBitsAndAcceptTheDriverStandaloneRoleSentinel() throws SQLException {
+        final var rows = mock(ResultSet.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getLong(1)).thenReturn(-2L);
+        when(rows.getLong(2)).thenReturn(100L);
+        final var connection = recoveryConnection(rows, 2);
+        doAnswer(invocation -> {
+            final var result = recoveryGeneration(2);
+            when(result.getString(5)).thenReturn("NULL");
+            return invocation.<ResultSetMapper<Object>> getArgument(1).apply(result);
+        }).when(connection).queryAndMap(contains("GV$INSTANCE"), any());
+        final var state = connection.readRecoveryState(recoveryOffset(), 8192, 10);
+        assertThat(state.skip(new LogMinerRow(100, 0, 0, "FFFFFFFFFFFFFFFE", 6, 0, null, null, null, null, "1", 0, 0, null))).isTrue();
+    }
+
+    @Test
+    void shouldRejectUnverifiedRecoveryTopologiesAndCompatibility() throws SQLException {
+        final var rows = mock(ResultSet.class);
+        final var connection = recoveryConnection(rows, 2);
+        final var generation = recoveryGeneration(2);
+        doAnswer(invocation -> invocation.<ResultSetMapper<Object>> getArgument(1).apply(generation))
+                .when(connection).queryAndMap(contains("GV$INSTANCE"), any());
+        when(generation.getString(5)).thenReturn("Control node");
+        assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).hasMessageContaining("single-instance");
+        when(generation.getString(5)).thenReturn(null);
+        when(generation.next()).thenReturn(true, true, false);
+        assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).hasMessageContaining("single-instance");
+        doReturn("2").when(connection).getIniParameter("COMPATIBLE_MODE");
+        assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).hasMessageContaining("COMPATIBLE_MODE");
+    }
+
+    private static DamengOffsetContext recoveryOffset() {
+        return new DamengOffsetContext(new DamengConnectorConfig(DamengTestConfiguration.configuration().build()), 100);
+    }
+
+    private static ResultSet recoveryGeneration(long count) throws SQLException {
+        final var rows = mock(ResultSet.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getLong(1)).thenReturn(11L);
+        when(rows.getLong(2)).thenReturn(count);
+        when(rows.getString(3)).thenReturn("NORMAL");
+        when(rows.getString(4)).thenReturn("OPEN");
+        when(rows.getTimestamp(6)).thenReturn(Timestamp.valueOf("2026-12-09 10:00:00"));
+        return rows;
+    }
+
+    private static DamengConnection recoveryConnection(ResultSet keys, long... counts) throws SQLException {
+        final var connection = validConnection();
+        doReturn(mock(Connection.class)).when(connection).connection();
+        doReturn(300L).when(connection).currentLsn();
+        final var observation = new AtomicInteger();
+        doAnswer(invocation -> invocation.<ResultSetMapper<Object>> getArgument(1).apply(
+                recoveryGeneration(counts[Math.min(observation.getAndIncrement(), counts.length - 1)])))
+                .when(connection).queryAndMap(contains("GV$INSTANCE"), any());
+        doAnswer(invocation -> invocation.<ResultSetMapper<Object>> getArgument(2).apply(keys))
+                .when(connection).prepareQueryAndMap(contains("V$RECV_ROLLBACK_TRX"), any(StatementPreparer.class), any());
+        return connection;
+    }
+
     @ParameterizedTest
     @ValueSource(ints = { Types.OTHER, Types.BLOB, Types.VARBINARY, Types.VARCHAR })
     void shouldNormalizeJsonbMetadataAndReadSnapshotAsText(int jdbcType) throws SQLException {

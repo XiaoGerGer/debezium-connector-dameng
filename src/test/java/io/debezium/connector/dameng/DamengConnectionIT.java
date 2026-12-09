@@ -76,6 +76,20 @@ class DamengConnectionIT {
     }
 
     @Test
+    void shouldRetainStandaloneRecoveryGenerationAcrossAJdbcReconnect() throws Exception {
+        Assumptions.assumeTrue(connection.getCompatibilityEnvironment().mode() == DamengCompatibilityMode.NATIVE);
+        final var config = new DamengConnectorConfig(DamengTestConfiguration.configuration().build());
+        final var offset = new DamengOffsetContext(config, connection.currentLsn());
+        final var sample = connection.readRecoveryState(offset, 8192, 10);
+        final var restored = new DamengOffsetContext.Loader(config).load(offset.getOffset());
+        assertThat(sample.generation().startupCount()).isPositive();
+        assertThat(restored.getOffset().get("startup_count")).isEqualTo(sample.generation().startupCount());
+        connection.close();
+        connection.validateRecoveryGeneration(sample);
+        assertThat(connection.readRecoveryState(restored, 8192, 10).generation()).isEqualTo(sample.generation());
+    }
+
+    @Test
     void shouldResolveAnOnlineTableByObjectIdAndReportItsRemoval() throws Exception {
         createTable("ID INT PRIMARY KEY");
         final long objectId = connection.getTableObjectId(tableId);
