@@ -35,6 +35,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.config.Configuration;
@@ -183,8 +185,10 @@ class DamengRecoverySafetyIT extends AbstractAsyncEngineConnectorTest {
         }
     }
 
-    @Test
-    void shouldRecoverAfterTheAdministratorClosesTaskSessionsWithoutDbaPrivileges() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = { "reread", "incremental" })
+    void shouldRecoverAfterTheAdministratorClosesTaskSessionsWithoutDbaPrivileges(String strategy) throws Exception {
+        config = config.edit().with("log.mining.transaction.strategy", strategy).build();
         start(DamengConnector.class, config, (success, message, error) -> {
             if (!success) {
                 failure.set(error == null ? new IllegalStateException(message) : error);

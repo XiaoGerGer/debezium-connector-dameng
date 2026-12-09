@@ -33,7 +33,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import io.debezium.config.Configuration;
 import io.debezium.embedded.async.AbstractAsyncEngineConnectorTest;
@@ -304,8 +304,9 @@ class DamengRuntimeSafetyIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void shouldFailWithoutPublishingOrAdvancingOffsetsWhenRequiredArchivesDisappear(boolean openTransaction) throws Exception {
+    @CsvSource({ "reread,false", "reread,true", "incremental,false", "incremental,true" })
+    void shouldFailWithoutPublishingOrAdvancingOffsetsWhenRequiredArchivesDisappear(String strategy, boolean openTransaction) throws Exception {
+        config = config.edit().with("log.mining.transaction.strategy", strategy).build();
         Assumptions.assumeTrue(System.getProperty("dameng.hostname") == null,
                 "archive removal is restricted to the fixture-owned disposable database");
         startEngine();

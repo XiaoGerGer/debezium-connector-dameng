@@ -21,6 +21,7 @@ import java.util.UUID;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -158,11 +159,16 @@ class DamengLogMiningWindowIT {
     }
 
     private List<Row> mine(DamengConnection miner, long start, long end) throws Exception {
+        return mine(miner, start, end, null);
+    }
+
+    private List<Row> mine(DamengConnection miner, long start, long end, String xidFilter) throws Exception {
         Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(100)).until(() -> miner.latestArchivedLsn() >= end);
         miner.startLogMining(start, end, false);
         try {
             return miner.queryAndMap("SELECT SCN, START_SCN, COMMIT_SCN, XID, OPERATION_CODE, ROLL_BACK, SQL_REDO, RS_ID FROM V$LOGMNR_CONTENTS "
-                    + "WHERE SCN >= " + start + " AND SCN <= " + end + " ORDER BY SCN, SSN", rows -> {
+                    + "WHERE SCN >= " + start + " AND SCN <= " + end
+                    + (xidFilter == null ? "" : " AND XID=HEXTORAW('" + xidFilter + "')") + " ORDER BY SCN, SSN", rows -> {
                         final List<Row> result = new ArrayList<>();
                         while (rows.next()) {
                             final var xid = rows.getBytes(4);
@@ -284,6 +290,95 @@ class DamengLogMiningWindowIT {
                 miner.execute("DROP TABLE " + table);
             }
         }
+    }
+
+    @Test
+    void shouldMatchCompleteMiningForSpilledSavepointRollbackAndTriggerRows() throws Exception {
+        final var table = DamengTestDatabase.schema() + ".DBZ_ORACLE_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        final var audit = table + "_AUD";
+        final var padding = table + "_PAD";
+        try (var miner = new DamengConnection(Configuration.create().with("hosts", DamengTestDatabase.hosts()).with("user", DamengTestDatabase.user())
+                .with("password", DamengTestDatabase.password()).build());
+                var writer = DriverManager.getConnection(DamengTestDatabase.jdbcUrl(), DamengTestDatabase.user(), DamengTestDatabase.password());
+                var buffer = new LogMinerTransactionBuffer(4096, 8192, 16, directory, 1048576, 0, LogMiningBufferType.HYBRID, true)) {
+            miner.execute("CREATE TABLE " + table + " (ID INT PRIMARY KEY, VAL VARCHAR(30))", "CREATE TABLE " + audit + " (ID INT, VAL VARCHAR(30))",
+                    "CREATE TABLE " + padding + " (ID INT, VAL VARCHAR(2400))");
+            try (var statement = writer.createStatement()) {
+                miner.execute("CREATE TRIGGER " + table + "_TR AFTER INSERT OR UPDATE ON " + table
+                        + " FOR EACH ROW BEGIN INSERT INTO " + audit + " VALUES(:NEW.ID,:NEW.VAL); END;");
+                writer.setAutoCommit(false);
+                final long start = miner.currentLsn();
+                statement.execute("INSERT INTO " + table + " VALUES(1,'original')");
+                statement.execute("UPDATE " + table + " SET VAL='kept' WHERE ID=1");
+                final var point = writer.setSavepoint("KEEP_FIRST_TWO");
+                for (int i = 10; i < 60; i++) {
+                    statement.execute("INSERT INTO " + table + " VALUES(" + i + ",'discard')");
+                }
+                final long first = miner.currentLsn();
+                final var prefix = mine(miner, start, first);
+                final var xid = prefix.stream().filter(row -> row.operation() == 1 && row.sql().contains("'original'")).findFirst().orElseThrow().xid();
+                feedTransaction(buffer, prefix, xid);
+                assertThat(buffer.committedTransactions()).isEmpty();
+                assertThat(buffer.diskBytes()).as("rollback must reach rows already spilled to disk").isPositive();
+                assertThat(buffer.completeWindow(first)).isLessThan(first);
+
+                // Rotate the physical archive before emitting undo. A switch can need more redo on a quiet fixture.
+                final int filesBefore = miner.readArchiveLogFiles().size();
+                miner.execute("ALTER SYSTEM SWITCH LOGFILE");
+                for (int i = 0; i < 32 && miner.readArchiveLogFiles().size() == filesBefore; i++) {
+                    miner.execute("INSERT INTO " + padding + " SELECT LEVEL,RPAD('pad',2400,'x') FROM DUAL CONNECT BY LEVEL<=2048");
+                }
+                assertThat(miner.readArchiveLogFiles()).hasSizeGreaterThan(filesBefore);
+                writer.rollback(point);
+                final long middle = miner.currentLsn();
+                feedTransaction(buffer, mine(miner, first + 1, middle, xid), xid);
+                assertThat(buffer.committedTransactions()).isEmpty();
+                buffer.completeWindow(middle);
+
+                statement.execute("UPDATE " + table + " SET VAL='final' WHERE ID=1");
+                writer.commit();
+                final long end = miner.currentLsn();
+                feedTransaction(buffer, mine(miner, middle + 1, end), xid);
+                final var committed = buffer.committedTransactions();
+                assertThat(committed).hasSize(1);
+                final List<String> actual = new ArrayList<>();
+                try (var rows = committed.get(0).open()) {
+                    for (LogMinerRow row; (row = rows.next()) != null;) {
+                        actual.add(row.redo());
+                    }
+                }
+                assertThat(miner.archiveLogsForRange(start, end)).as("the same transaction spans physical archive files").hasSizeGreaterThan(1);
+                final var full = mine(miner, start, end, xid).stream().filter(row -> row.rollback() == 0)
+                        .filter(row -> row.operation() == 1 || row.operation() == 3).map(Row::sql).toList();
+                assertThat(full).as("three application changes and three audit inserts").hasSize(6);
+                assertThat(actual).containsExactlyElementsOf(full);
+                try (var result = statement.executeQuery("SELECT VAL FROM " + audit + " ORDER BY VAL")) {
+                    final List<String> finalAudit = new ArrayList<>();
+                    while (result.next()) {
+                        finalAudit.add(result.getString(1));
+                    }
+                    assertThat(finalAudit).containsExactly("final", "kept", "original");
+                }
+                buffer.release(committed.get(0));
+                assertThat(buffer.completeWindow(end)).isEqualTo(end);
+                assertThat(buffer.diskBytes()).isZero();
+            }
+            finally {
+                writer.rollback();
+                miner.execute("DROP TABLE " + table, "DROP TABLE " + audit, "DROP TABLE " + padding);
+            }
+        }
+    }
+
+    private void feedTransaction(LogMinerTransactionBuffer buffer, List<Row> rows, String xid) {
+        buffer.beginWindow();
+        for (var row : rows) {
+            if (xid.equals(row.xid())) {
+                buffer.add(new LogMinerRow(row.lsn(), row.startLsn(), row.commitLsn(), xid, row.operation(), row.rollback(),
+                        null, null, null, row.sql(), row.recordSetId(), 0, 0, Instant.EPOCH));
+            }
+        }
+        buffer.finishWindow();
     }
 
     private record Row(long lsn, long startLsn, long commitLsn, String xid, int operation, int rollback, String sql, String recordSetId) {
