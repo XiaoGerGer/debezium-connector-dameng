@@ -335,7 +335,7 @@ For example, if a transaction started at LSN 100 and a successful window ended a
 Keep the archives covering the persisted offset even when the live scan has advanced.
 
 The default `log.mining.transaction.strategy=reread` reconstructs unfinished transactions by mining from the safe position through the next window end.
-Use `log.mining.transaction.strategy=incremental` for ordinary local transactions in native compatibility mode on a standalone OPEN/NORMAL instance or a verified physical Data Watch pair with single-instance members (`N_EP=1`).
+Use `log.mining.transaction.strategy=incremental` for ordinary local transactions in the supported Dameng compatibility modes (`0`, `2`, `4`, and `7`) on a standalone OPEN/NORMAL instance or a verified physical Data Watch pair with single-instance members (`N_EP=1`).
 For a pair, configure `database.hosts` with both members and set `database.capture.role` to `primary` or `standby`.
 To switch an existing HA connector from `reread`, retain its connector identity, offsets, schema history and archives covering the replay position, update the transaction strategy and restart the task.
 In the example above, the running task keeps its provisional changes and starts its next window at 501.
@@ -358,9 +358,11 @@ Compare `OldestReplayLsn` with `ScannedUpperLsn` to distinguish a retained trans
 Check the full build with `SELECT ID_CODE;` before enabling incremental mining.
 Data Watch tests exercised long transactions, savepoint rollback, restart and role changes on `03134284194-20240621-232765-20108` and `03134284194-20260521-328319-20108`.
 The packaged Kafka Connect worker and the former primary rejoining as a mining standby after a crash were tested on rev328319.
-The validated rollback workload uses ordinary INSERT, UPDATE and DELETE, `RLOG_APPEND_LOGIC=2` and `COMPATIBLE_MODE=0`.
+The validated rollback workload uses ordinary INSERT, UPDATE and DELETE with `RLOG_APPEND_LOGIC=2`.
+The rev328319 Data Watch tests cover both capture roles in all four supported compatibility modes.
 Keep XA workloads on the default strategy. DMDSC is outside the supported connector topologies.
 Incremental mining stops before dispatch if it encounters an unverified operation such as batch UPDATE or LOB data, or needs to resolve rollback of DDL.
+On rev232765, successful `ALTER TABLE` statements can produce rollback markers in the DDL transaction. Historical DDL replay tests triggered the incremental guard in both modes `0` and `2`. The Oracle-mode test, which added a `DATE` column with a default, replayed successfully with `reread`.
 To return to `reread`, restart the same connector with the updated configuration and retain its source offsets, schema history and continuous archive chain.
 
 The transaction cache defaults to 64 MiB of estimated memory, one million retained transaction metadata entries, 1 GiB of per-run spill files and 16 MiB of UTF-16 payload per SQL_REDO statement.

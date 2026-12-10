@@ -127,13 +127,15 @@ class DamengConnectionTest {
         assertThat(state.skip(new LogMinerRow(105, 0, 0, "2F2C", 6, 0, null, null, null, null, "1", 0, 0, null))).isFalse();
     }
 
-    @Test
-    void shouldMatchAllRawXidBitsAndAcceptTheDriverStandaloneRoleSentinel() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(strings = { "0", "2", "4", "7" })
+    void shouldMatchAllRawXidBitsInEverySupportedCompatibilityMode(String mode) throws SQLException {
         final var rows = mock(ResultSet.class);
         when(rows.next()).thenReturn(true, false);
         when(rows.getLong(1)).thenReturn(-2L);
         when(rows.getLong(2)).thenReturn(100L);
         final var connection = recoveryConnection(rows, 2);
+        doReturn(mode).when(connection).getIniParameter("COMPATIBLE_MODE");
         doAnswer(invocation -> {
             final var result = recoveryGeneration(2);
             when(result.getString(5)).thenReturn("NULL");
@@ -144,7 +146,7 @@ class DamengConnectionTest {
     }
 
     @Test
-    void shouldRejectUnverifiedRecoveryTopologiesAndCompatibility() throws SQLException {
+    void shouldRejectUnverifiedRecoveryTopologies() throws SQLException {
         final var rows = mock(ResultSet.class);
         final var connection = recoveryConnection(rows, 2);
         final var generation = recoveryGeneration(2);
@@ -155,8 +157,6 @@ class DamengConnectionTest {
         when(generation.getString(5)).thenReturn(null);
         when(generation.next()).thenReturn(true, true, false);
         assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).hasMessageContaining("single-instance");
-        doReturn("2").when(connection).getIniParameter("COMPATIBLE_MODE");
-        assertThatThrownBy(() -> connection.readRecoveryState(recoveryOffset(), 8192, 10)).hasMessageContaining("COMPATIBLE_MODE");
     }
 
     @ParameterizedTest

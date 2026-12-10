@@ -1182,6 +1182,18 @@ image=dm8:dm8_20261021_rev328319_x86_kylin10_64
   -Dit.test='DamengKafkaConnectIT#shouldResumeIncrementalPrimaryCaptureAfterWorkerKillAndDatabaseTakeover'
 ----
 
+To rerun the compatibility mode matrix on rev328319, run the embedded primary and standby capture cases for each mode.
+The fixture applies the selected mode to both members and checks the effective setting before enabling replication.
+
+[source,bash]
+----
+for mode in 0 2 4 7; do
+  ./mvnw verify -Pdameng-tests -Ddameng.image="$image" -Ddameng.compatible.mode="$mode" \
+    -Ddameng.failsafe.reports.directory="target/ha-incremental-mode-$mode" \
+    -Dit.test='DamengStandbyIT#shouldMineIncrementallyAcrossRestartAndRoleChange' || break
+done
+----
+
 == Incremental long-transaction comparison
 
 Run the paired smoke workload with JDK 25, a local rev328319 database image and the `apache/kafka:3.9.1` image.
