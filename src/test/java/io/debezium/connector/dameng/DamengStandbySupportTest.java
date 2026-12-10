@@ -48,6 +48,29 @@ class DamengStandbySupportTest {
     }
 
     @Test
+    void shouldUsePrimaryCrashEvidenceAndRejectAWindowAcrossEitherMemberRestart() throws Exception {
+        support.initialize(reader);
+        final var readerIdentity = reader.readPrimaryStandbyIdentity();
+        when(reader.primaryStandbyIdentity()).thenReturn(readerIdentity);
+        final var primaryStartup = new DamengRecoveryState.Generation(10, 5);
+        final var readerStartup = new DamengRecoveryState.Generation(20, 2);
+        final var source = new DamengRecoveryState(primaryStartup, 300, java.util.Set.of(new DamengRecoveryState.Key(1, 100)));
+        when(primary.readRollbackEvidence(primaryIdentity, 8192, 10)).thenReturn(source);
+        when(reader.readRecoveryGeneration(readerIdentity)).thenReturn(readerStartup);
+        when(primary.readRecoveryGeneration(primaryIdentity)).thenReturn(primaryStartup);
+        final var recovery = support.readRecoveryState(reader, 8192, 10);
+        assertThat(recovery).isSameAs(source);
+        support.validateRecoveryGeneration(reader, recovery);
+        when(reader.readRecoveryGeneration(readerIdentity)).thenReturn(new DamengRecoveryState.Generation(20, 3));
+        assertThatThrownBy(() -> support.validateRecoveryGeneration(reader, recovery))
+                .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("08006"));
+        when(reader.readRecoveryGeneration(readerIdentity)).thenReturn(readerStartup);
+        when(primary.readRecoveryGeneration(primaryIdentity)).thenReturn(new DamengRecoveryState.Generation(10, 6));
+        assertThatThrownBy(() -> support.validateRecoveryGeneration(reader, recovery))
+                .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("08006"));
+    }
+
+    @Test
     void shouldRejectStandaloneWriteConnectionBeforeInitializingStandbyCapture() throws Exception {
         when(primary.requiresDatabaseLineage()).thenReturn(false);
         assertThatThrownBy(() -> support.initialize(reader))

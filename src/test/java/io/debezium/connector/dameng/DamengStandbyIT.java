@@ -11,6 +11,7 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -110,6 +111,137 @@ class DamengStandbyIT extends AbstractAsyncEngineConnectorTest {
                 stopConnector();
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "primary", "standby" })
+    void shouldMineIncrementallyAcrossRestartAndRoleChange(String role) throws Exception {
+        try (var environment = new DamengPrimaryStandbyEnvironment()) {
+            environment.start();
+            final String table = "DBZ_HA_INCREMENTAL";
+            final String insert = "INSERT INTO SYSDBA." + table + " VALUES ";
+            execute(environment, "CREATE TABLE SYSDBA." + table + " (ID INT PRIMARY KEY)");
+            final var config = configuration(environment, table).with("database.capture.role", role)
+                    .with("log.mining.transaction.strategy", "incremental").with("snapshot.mode", "no_data").build();
+            try {
+                startEngine(config);
+                Awaitility.await().atMost(Duration.ofSeconds(45)).untilAsserted(() -> {
+                    assertThat(failure.get()).isNull();
+                    final var offset = readLastCommittedOffset(config, new DamengPartition("dameng").getSourcePartition());
+                    assertThat(offset).containsEntry("snapshot_completed", true);
+                });
+                execute(environment, insert + "(1)");
+                final var initial = nextData(table);
+                assertThat(afterId(initial)).isOne();
+                final var originalOpen = initial.sourceOffset().get(DamengOffsetContext.PRIMARY_OPEN_GUID_KEY);
+                final var family = initial.sourceOffset().get(DamengOffsetContext.PERMANENT_MAGIC_KEY);
+                assertThat(originalOpen).isNotNull();
+                assertThat(family).isNotNull();
+                try (var writer = environment.primaryConnection(); var statement = writer.createStatement()) {
+                    writer.setAutoCommit(false);
+                    statement.execute(insert + "(2)");
+                    final var savepoint = writer.setSavepoint("DBZ_KEEP");
+                    statement.execute(insert + "(3)");
+                    execute(environment, insert + "(4)");
+                    final var firstFence = nextData(table);
+                    assertThat(afterId(firstFence)).isEqualTo(4);
+                    awaitDurableOffset(config, firstFence);
+                    execute(environment, insert + "(5)");
+                    final var secondFence = nextData(table);
+                    assertThat(afterId(secondFence)).isEqualTo(5);
+                    awaitDurableOffset(config, secondFence);
+                    final var mbeans = ManagementFactory.getPlatformMBeanServer();
+                    final var metrics = new ObjectName("debezium.dameng:type=connector-metrics,context=streaming,server=dameng");
+                    assertThat((Long) mbeans.getAttribute(metrics, "ReconstructionSessions")).isZero();
+                    final long pinned = ((Number) secondFence.sourceOffset().get("lsn")).longValue();
+                    assertThat(pinned).isLessThan(((Number) firstFence.sourceOffset().get("commit_lsn")).longValue());
+
+                    stopConnector();
+                    consumedLines.clear();
+                    startEngine(config);
+                    execute(environment, insert + "(6)");
+                    assertThat(afterId(nextData(table))).isEqualTo(6);
+                    writer.rollback(savepoint);
+                    statement.execute(insert + "(7)");
+                    writer.commit();
+                    assertThat(afterId(nextData(table))).isEqualTo(2);
+                    assertThat(afterId(nextData(table))).isEqualTo(7);
+                    execute(environment, insert + "(8)");
+                    final var committed = nextData(table);
+                    assertThat(afterId(committed)).isEqualTo(8);
+                    awaitDurableOffset(config, committed);
+                    awaitReplayPast(config, committed, pinned);
+                }
+
+                final long releaseBoundary;
+                // The standby reader needs a surviving standby after the role change.
+                if ("standby".equals(role)) {
+                    environment.restartStandby();
+                    execute(environment, insert + "(10)");
+                    final var afterRestart = nextData(table);
+                    assertThat(afterId(afterRestart)).isEqualTo(10);
+                    awaitDurableOffset(config, afterRestart);
+                    releaseBoundary = ((Number) afterRestart.sourceOffset().get("commit_lsn")).longValue();
+                    environment.switchover();
+                }
+                else {
+                    try (var victim = environment.primaryConnection(); var statement = victim.createStatement()) {
+                        victim.setAutoCommit(false);
+                        statement.execute(insert + "(9)");
+                        final long victimXid;
+                        try (var xid = statement.executeQuery("SELECT TRX_ID FROM V$SESSIONS WHERE SESS_ID=SESSID()")) {
+                            assertThat(xid.next()).isTrue();
+                            victimXid = xid.getLong(1);
+                        }
+                        execute(environment, insert + "(10)");
+                        final var beforeFailure = nextData(table);
+                        assertThat(afterId(beforeFailure)).isEqualTo(10);
+                        awaitDurableOffset(config, beforeFailure);
+                        environment.killPrimaryAndTakeover();
+                        try (var promoted = environment.primaryConnection();
+                                var lookup = promoted.createStatement();
+                                var rows = lookup.executeQuery("SELECT BEGIN_LSN FROM V$RECV_ROLLBACK_TRX WHERE TRX_ID=" + victimXid)) {
+                            assertThat(rows.next()).as("promoted member identifies the abandoned transaction").isTrue();
+                            releaseBoundary = rows.getLong(1);
+                            assertThat(releaseBoundary).isPositive();
+                            assertThat(rows.next()).isFalse();
+                        }
+                    }
+                }
+                execute(environment, insert + "(11)");
+                final var afterSwitch = nextData(table);
+                assertThat(afterId(afterSwitch)).isEqualTo(11);
+                assertThat(afterSwitch.sourceOffset().get(DamengOffsetContext.PERMANENT_MAGIC_KEY)).isEqualTo(family);
+                assertThat(afterSwitch.sourceOffset().get(DamengOffsetContext.PRIMARY_OPEN_GUID_KEY)).isNotNull().isNotEqualTo(originalOpen);
+                awaitDurableOffset(config, afterSwitch);
+                // The next transaction commits after the new task has sampled its recovery upper LSN.
+                execute(environment, insert + "(12)");
+                final var afterRecovery = nextData(table);
+                assertThat(afterId(afterRecovery)).isEqualTo(12);
+                awaitDurableOffset(config, afterRecovery);
+                awaitReplayPast(config, afterRecovery, releaseBoundary);
+                try (var primary = environment.primaryConnection();
+                        var statement = primary.createStatement();
+                        var rows = statement.executeQuery("SELECT ID FROM SYSDBA." + table + " ORDER BY ID")) {
+                    final var ids = new ArrayList<Integer>();
+                    while (rows.next()) {
+                        ids.add(rows.getInt(1));
+                    }
+                    assertThat(ids).containsExactly(1, 2, 4, 5, 6, 7, 8, 10, 11, 12);
+                }
+                assertThat(failure.get()).isNull();
+            }
+            finally {
+                stopConnector();
+            }
+        }
+    }
+
+    private void awaitReplayPast(Configuration config, SourceRecord record, long lowerBound) {
+        Awaitility.await().atMost(Duration.ofSeconds(30)).ignoreExceptions().untilAsserted(() -> {
+            final var offset = readLastCommittedOffset(config, record.sourcePartition());
+            assertThat(((Number) offset.get("lsn")).longValue()).isGreaterThan(lowerBound);
+        });
     }
 
     private static int afterId(SourceRecord record) {
@@ -398,6 +530,68 @@ class DamengStandbyIT extends AbstractAsyncEngineConnectorTest {
                 assertThat(rows.next()).isFalse();
             }
         });
+    }
+
+    @Test
+    void shouldReleaseCrashedTransactionWhenFormerPrimaryRejoinsAsMiningStandby() throws Exception {
+        try (var environment = new DamengPrimaryStandbyEnvironment()) {
+            environment.start();
+            final String table = "DBZ_ST_REJOIN";
+            final String insert = "INSERT INTO SYSDBA." + table + " VALUES ";
+            execute(environment, "CREATE TABLE SYSDBA." + table + " (ID INT PRIMARY KEY)", insert + "(1)");
+            final var original = configuration(environment, table).with("snapshot.mode", "initial").build();
+            final var incremental = original.edit().with("log.mining.transaction.strategy", "incremental").build();
+            try {
+                startEngine(original);
+                assertThat(afterId(nextData(table))).isOne();
+                final long xid;
+                final long pinnedLsn;
+                try (var victim = environment.primaryConnection(); var statement = victim.createStatement()) {
+                    victim.setAutoCommit(false);
+                    statement.execute(insert + "(2)");
+                    try (var rows = statement.executeQuery("SELECT TRX_ID FROM V$SESSIONS WHERE SESS_ID=SESSID()")) {
+                        assertThat(rows.next()).isTrue();
+                        xid = rows.getLong(1);
+                    }
+                    execute(environment, insert + "(3)");
+                    final var fence = nextData(table);
+                    assertThat(afterId(fence)).isEqualTo(3);
+                    awaitDurableOffset(original, fence);
+                    // The source offset on a DML event can describe a partially dispatched window.
+                    // A later fence observes the completed window containing this open transaction.
+                    execute(environment, insert + "(4)");
+                    final var durableFence = nextData(table);
+                    assertThat(afterId(durableFence)).isEqualTo(4);
+                    awaitDurableOffset(original, durableFence);
+                    pinnedLsn = ((Number) durableFence.sourceOffset().get("lsn")).longValue();
+                    stopConnector();
+                    consumedLines.clear();
+                    environment.killPrimaryAndTakeover();
+                }
+                environment.startStandby();
+                final String rollback = "SELECT BEGIN_LSN FROM V$RECV_ROLLBACK_TRX WHERE TRX_ID=" + xid;
+                try (var primary = environment.primaryConnection(); var statement = primary.createStatement(); var rows = statement.executeQuery(rollback)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).as("durable position includes the matched victim START").isEqualTo(pinnedLsn);
+                    assertThat(rows.next()).isFalse();
+                }
+                try (var standby = DriverManager.getConnection(environment.standbyJdbcUrl(), DamengPrimaryStandbyEnvironment.USER,
+                        DamengPrimaryStandbyEnvironment.PASSWORD); var statement = standby.createStatement(); var rows = statement.executeQuery(rollback)) {
+                    assertThat(rows.next()).as("mining standby has no local rollback evidence for the old primary").isFalse();
+                }
+                execute(environment, insert + "(5)");
+                startEngine(incremental);
+                assertThat(afterId(nextData(table))).isEqualTo(5);
+                execute(environment, insert + "(6)");
+                final var pastSample = nextData(table);
+                assertThat(afterId(pastSample)).isEqualTo(6);
+                awaitDurableOffset(incremental, pastSample);
+                awaitReplayPast(incremental, pastSample, pinnedLsn);
+            }
+            finally {
+                stopConnector();
+            }
+        }
     }
 
     @Test

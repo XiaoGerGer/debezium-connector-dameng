@@ -68,7 +68,9 @@ public final class DamengChangeEventSourceFactory implements ChangeEventSourceFa
 
     @Override
     public StreamingChangeEventSource<DamengPartition, DamengOffsetContext> getStreamingChangeEventSource() {
-        return new DamengStreamingChangeEventSource(config, connectionFactory, dispatcher, errorHandler, clock, schema, streamingMetrics);
+        final var source = new DamengStreamingChangeEventSource(config, connectionFactory, dispatcher, errorHandler, clock, schema, streamingMetrics);
+        source.setStandbySupport(standby);
+        return source;
     }
 
     @Override

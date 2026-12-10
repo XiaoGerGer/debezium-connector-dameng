@@ -68,7 +68,8 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
     private final Path pluginDirectory;
     private final Path logsDirectory;
     private final Path sendGateJar;
-    private final Network network = Network.newNetwork();
+    private final Network network;
+    private final boolean ownsNetwork;
     private GenericContainer<?> database;
     private KafkaRuntimeContainer kafka;
     private final List<KafkaRuntimeContainer> brokers = new ArrayList<>();
@@ -89,6 +90,12 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
     }
 
     DamengKafkaConnectEnvironment(int brokerCount) throws Exception {
+        this(brokerCount, null);
+    }
+
+    DamengKafkaConnectEnvironment(int brokerCount, Network databaseNetwork) throws Exception {
+        ownsNetwork = databaseNetwork == null;
+        network = ownsNetwork ? Network.newNetwork() : databaseNetwork;
         assertThat(brokerCount).isIn(1, 3);
         this.brokerCount = brokerCount;
         pluginDirectory = Files.createTempDirectory(buildDirectory, "dameng-connect-plugin-");
@@ -126,7 +133,10 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
             }
         });
         prepareDatabase();
+        startKafka();
+    }
 
+    void startKafka() throws Exception {
         for (int node = 1; node <= brokerCount; node++) {
             brokers.add(new KafkaRuntimeContainer(node));
         }
@@ -453,7 +463,9 @@ final class DamengKafkaConnectEnvironment implements AutoCloseable {
                     }
                 }
                 finally {
-                    network.close();
+                    if (ownsNetwork) {
+                        network.close();
+                    }
                 }
             }
         }

@@ -1167,6 +1167,21 @@ It separates C getData wall/caller-CPU time, result-queue polling sleeps, transa
 sampled string-conversion time, and END wall/caller-CPU time.
 The probe's instrumentation overhead limits interpretation; parameter effects were confirmed in a separate run without the probe.
 
+== Physical primary/standby incremental mining
+
+Use a locally loaded DM image and JDK 25. The tests build an isolated Data Watch pair from a physical backup.
+The embedded engine exercises both capture roles, cross-window savepoint rollback, task restart, role change and the former primary rejoining as a standby.
+The packaged worker test also checks delivery and the replay LSN stored in Kafka after the worker and the primary both fail.
+
+[source,bash]
+----
+image=dm8:dm8_20261021_rev328319_x86_kylin10_64
+./mvnw verify -Pdameng-tests -Ddameng.image="$image" \
+  -Dit.test='DamengStandbyIT#shouldMineIncrementallyAcrossRestartAndRoleChange+shouldReleaseCrashedTransactionWhenFormerPrimaryRejoinsAsMiningStandby'
+./mvnw verify -Pdameng-connect-tests,assembly -Ddameng.image="$image" \
+  -Dit.test='DamengKafkaConnectIT#shouldResumeIncrementalPrimaryCaptureAfterWorkerKillAndDatabaseTakeover'
+----
+
 == Incremental long-transaction comparison
 
 Run the paired smoke workload with JDK 25, a local rev328319 database image and the `apache/kafka:3.9.1` image.

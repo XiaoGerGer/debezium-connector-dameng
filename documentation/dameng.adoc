@@ -335,7 +335,9 @@ For example, if a transaction started at LSN 100 and a successful window ended a
 Keep the archives covering the persisted offset even when the live scan has advanced.
 
 The default `log.mining.transaction.strategy=reread` reconstructs unfinished transactions by mining from the safe position through the next window end.
-Use `log.mining.transaction.strategy=incremental` on a verified standalone OPEN/NORMAL source with ordinary local transactions and native compatibility mode.
+Use `log.mining.transaction.strategy=incremental` for ordinary local transactions in native compatibility mode on a standalone OPEN/NORMAL instance or a verified physical Data Watch pair with single-instance members (`N_EP=1`).
+For a pair, configure `database.hosts` with both members and set `database.capture.role` to `primary` or `standby`.
+To switch an existing HA connector from `reread`, retain its connector identity, offsets, schema history and archives covering the replay position, update the transaction strategy and restart the task.
 In the example above, the running task keeps its provisional changes and starts its next window at 501.
 A savepoint rollback removes changes from the same transaction whose SCN is earlier and whose unsigned 32-bit RS_ID exceeds the marker's RS_ID.
 The full rollback marker discards the transaction. A commit delivers the remaining changes in order.
@@ -345,14 +347,19 @@ The spill quota must accommodate the old file and its surviving rows during the 
 Incremental mining reads the current startup rollback list each time a task starts.
 Grant the capture user read access to the startup and mining views, including `V$DATABASE`, `GV$INSTANCE`, `V$INSTANCE`, `V$RLOG` and `V$RECV_ROLLBACK_TRX`.
 The task checks database identity and startup count before mining and before dispatch.
-If the same database restarts, the task uses the configured retry policy to resume at its persisted offset.
+If the database restarts or the primary role moves, the task uses the configured retry policy to rebuild its transaction cache from the persisted offset.
+For a pair, the connector verifies the database family and primary-open history against the acknowledged position.
+With standby capture, it samples `V$RECV_ROLLBACK_TRX` on the current primary, verifies that both members report the same primary-open record, and mines the standby up to its replay boundary. Keep the primary reachable and grant the capture user access to its recovery view.
+A promoted member can retain its startup count while its primary-open record changes. A former primary rejoining as a standby can have an empty local recovery view.
 Only a real LogMiner START whose XID and SCN match TRX_ID and BEGIN_LSN in the startup rollback view identifies a crash victim.
 When a further restart removes evidence, unmatched transactions continue to hold the safe position while other commits can still be delivered.
 Compare `OldestReplayLsn` with `ScannedUpperLsn` to distinguish a retained transaction from a stalled scan.
 
-Before enabling incremental mining, compare `SELECT ID_CODE;` with the tested DM build `03134284194-20260521-328319-20108` and validate the workload on that build.
+Check the full build with `SELECT ID_CODE;` before enabling incremental mining.
+Data Watch tests exercised long transactions, savepoint rollback, restart and role changes on `03134284194-20240621-232765-20108` and `03134284194-20260521-328319-20108`.
+The packaged Kafka Connect worker and the former primary rejoining as a mining standby after a crash were tested on rev328319.
 The validated rollback workload uses ordinary INSERT, UPDATE and DELETE, `RLOG_APPEND_LOGIC=2` and `COMPATIBLE_MODE=0`.
-Use the default strategy on XA, clustered, or primary/standby sources.
+Keep XA workloads on the default strategy. DMDSC is outside the supported connector topologies.
 Incremental mining stops before dispatch if it encounters an unverified operation such as batch UPDATE or LOB data, or needs to resolve rollback of DDL.
 To return to `reread`, restart the same connector with the updated configuration and retain its source offsets, schema history and continuous archive chain.
 
@@ -591,7 +598,7 @@ Byte budgets are bytes; time units follow each option's name.
 |snapshot.fetch.size |Effective 2000 |JDBC fetch hint; not a driver memory guarantee.
 |snapshot.delay.ms / streaming.delay.ms |0 / 0 |Framework phase delays.
 |query.fetch.size |2000 |LogMiner fetch hint; not a transaction/window size.
-|log.mining.transaction.strategy |reread |reread reconstructs unfinished transactions in each advancing window. incremental reads forward and reconciles ordinary local transactions on a verified standalone source.
+|log.mining.transaction.strategy |reread |reread reconstructs unfinished transactions in each advancing window. incremental reads forward and reconciles ordinary local transactions on verified standalone or physical primary/standby sources.
 |log.mining.window.strategy |archive_bytes |archive_bytes or fixed.
 |log.mining.window.max.bytes |67108864 |Soft whole-file forward budget for archive_bytes.
 |log.mining.batch.size |1000 |LSN span for fixed mode only.

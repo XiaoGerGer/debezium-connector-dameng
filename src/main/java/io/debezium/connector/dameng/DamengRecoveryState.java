@@ -18,7 +18,7 @@ import org.slf4j.LoggerFactory;
 import io.debezium.connector.dameng.logminer.LogMinerRow;
 import io.debezium.connector.dameng.logminer.events.EventType;
 
-/** Task-local positive evidence from one standalone database startup. Never serialized into offsets. */
+/** Task-local positive evidence from a single startup of the writable source. Never serialized into offsets. */
 final class DamengRecoveryState {
     private static final Logger LOGGER = LoggerFactory.getLogger(DamengRecoveryState.class);
     // Covers the sampled key and its potential entry in the active-XID index, including map overhead.
