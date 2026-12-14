@@ -362,7 +362,7 @@ The validated rollback workload uses ordinary INSERT, UPDATE and DELETE with `RL
 The rev328319 Data Watch tests cover both capture roles in all four supported compatibility modes.
 Keep XA workloads on the default strategy. DMDSC is outside the supported connector topologies.
 Incremental mining stops before dispatch if it encounters an unverified operation such as batch UPDATE or LOB data, or needs to resolve rollback of DDL.
-On rev232765, successful `ALTER TABLE` statements can produce rollback markers in the DDL transaction. Historical DDL replay tests triggered the incremental guard in both modes `0` and `2`. The Oracle-mode test, which added a `DATE` column with a default, replayed successfully with `reread`.
+On rev232765, successful `ALTER TABLE` statements can produce rollback markers in the DDL transaction. Incremental mining keeps buffered DDL and continues if the partial rollback boundary is at or after every buffered DDL record's `RS_ID`. It stops if a rollback can reach a DDL record or its `RS_ID` is unknown.
 To return to `reread`, restart the same connector with the updated configuration and retain its source offsets, schema history and continuous archive chain.
 
 The transaction cache defaults to 64 MiB of estimated memory, one million retained transaction metadata entries, 1 GiB of per-run spill files and 16 MiB of UTF-16 payload per SQL_REDO statement.

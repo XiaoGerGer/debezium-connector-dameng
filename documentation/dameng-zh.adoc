@@ -757,7 +757,7 @@ Connector 只读取归档 REDO，未归档尾部会增加延迟。LSN 是日志�
 `log.mining.transaction.strategy=incremental` 可用于单机和单实例成员组成的 Data Watch 物理主备（`N_EP=1`）。运行中的任务保存未提交事务，下个窗口从上次扫描位置之后开始，使用 redo 的回滚标记处理保存点和整笔回滚。
 通过 `SELECT ID_CODE;` 核对完整构建号。主备长事务、保存点回滚、重启和切换覆盖 `03134284194-20240621-232765-20108` 与 `03134284194-20260521-328319-20108`。打包 Kafka Connect worker 以及旧主故障后重新作为采集备库加入的场景在 rev328319 上验证。
 适用工作负载为 `RLOG_APPEND_LOGIC=2` 下的普通本地 INSERT、UPDATE、DELETE。支持 `COMPATIBLE_MODE=0`、`2`、`4` 和 `7`，rev328319 上的主库和备库采集均覆盖这四种模式。XA 使用默认策略。DMDSC 不在连接器支持的拓扑范围内。
-在 rev232765 上，成功执行的 `ALTER TABLE` 也可能在含 DDL 的事务中产生回滚标记。模式 `0` 和 `2` 的历史 DDL 重放均实测触发增量策略的 DDL 回滚保护。模式 `2` 中新增带默认值的 `DATE` 列的用例使用 `reread` 可以重放。
+在 rev232765 上，成功执行的 `ALTER TABLE` 也可能在含 DDL 的事务中产生回滚标记。部分回滚的边界 `RS_ID` 大于或等于缓存中的每条 DDL 的 `RS_ID` 时，增量策略保留这些 DDL 并继续挖掘。回滚可能影响 DDL 或无法确定 DDL 的 `RS_ID` 时停止。
 主备部署在 `database.hosts` 填写两个成员地址，通过 `database.capture.role=primary` 或 `standby` 选择采集端。两种角色均须能读取当前主库的 `V$RECV_ROLLBACK_TRX`。
 已有主备任务可保留 Connector 名称、offset、schema history 和覆盖该 offset 的归档，将策略从 `reread` 改为 `incremental` 后重启任务。
 角色切换或实例重启后，任务按重试配置从持久化安全位点重放，并核对数据库家族、主库打开历史和归档连续性。备库采集还会核对主备两端的主库历史，并以备库已经回放的位置限制扫描上界。
