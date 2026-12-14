@@ -43,6 +43,7 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
     private final String[] instanceNames = new String[2];
     private final int oguid = 100_000 + Math.floorMod(UUID.randomUUID().hashCode(), 900_000);
     private final Path logDirectory;
+    private final String compatibilityMode = Integer.toString(DamengTestDatabase.requestedCompatibilityMode());
     private int primary;
 
     DamengPrimaryStandbyEnvironment() throws IOException {
@@ -91,6 +92,13 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
                 configure(i);
                 startServer(i, true);
                 awaitConnection(i);
+                try (var db = connection(i);
+                        var statement = db.createStatement();
+                        var rows = statement.executeQuery("SELECT PARA_VALUE FROM V$DM_INI WHERE PARA_NAME='COMPATIBLE_MODE'")) {
+                    if (!rows.next() || !compatibilityMode.equals(rows.getString(1))) {
+                        throw new IllegalStateException("Dameng HA member " + i + " did not start with COMPATIBLE_MODE=" + compatibilityMode);
+                    }
+                }
                 sql(i, "SP_SET_OGUID(" + oguid + ")", "ALTER DATABASE " + (i == 0 ? "PRIMARY" : "STANDBY"),
                         "SP_SET_PARA_VALUE(1,'ALTER_MODE_STATUS',0)");
             }
@@ -115,6 +123,7 @@ final class DamengPrimaryStandbyEnvironment implements AutoCloseable {
         values.put("MAL_INI", "1");
         values.put("ARCH_INI", "1");
         values.put("RLOG_SEND_APPLY_MON", "64");
+        values.put("COMPATIBLE_MODE", compatibilityMode);
         values.put("RLOG_APPEND_LOGIC", "2");
         values.put("RLOG_IGNORE_TABLE_SET", "1");
         values.put("RLOG_LLOG_COMPRESS", "0");

@@ -103,7 +103,7 @@ public final class DamengConnectorConfig extends HistorizedRelationalDatabaseCon
             .withDisplayName("Log mining transaction strategy").withEnum(TransactionStrategy.class, TransactionStrategy.REREAD)
             .withWidth(Width.MEDIUM).withImportance(Importance.HIGH)
             .withDescription("Use reread to reconstruct open transactions, or incremental for forward-only windows with rollback markers "
-                    + "on a verified native-mode DM source using local transactions.");
+                    + "for ordinary local transactions in supported Dameng compatibility modes.");
     public static final Field LOG_MINING_WINDOW_STRATEGY = Field.create("log.mining.window.strategy")
             .withDisplayName("Mining window strategy").withEnum(MiningWindowStrategy.class, MiningWindowStrategy.ARCHIVE_BYTES)
             .withWidth(Width.MEDIUM).withImportance(Importance.MEDIUM)

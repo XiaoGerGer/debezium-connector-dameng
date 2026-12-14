@@ -283,6 +283,46 @@ class LogMinerTransactionBufferTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldRetainDdlOutsideTheRollbackBoundaryAcrossWindows(LogMiningBufferType type) {
+        final long memory = type == LogMiningBufferType.MEMORY ? 16384 : 1000;
+        try (var buffer = new LogMinerTransactionBuffer(memory, 65536, 10, directory, 65536, 0, type, true)) {
+            final var ddl = row("a", 101, 100, 5, 0, "ALTER TABLE T ADD C INT", "2");
+            final var kept = row("a", 102, 100, 1, 0, "retained insert", "3");
+            buffer.add(ddl);
+            buffer.add(kept);
+            buffer.add(row("a", 103, 100, 1, 0, "x".repeat(3000), "4"));
+            assertThat(buffer.spilledTransactions()).isEqualTo(type == LogMiningBufferType.MEMORY ? 0 : 1);
+            assertThat(buffer.completeWindow(110)).isEqualTo(100);
+            buffer.beginWindow();
+            buffer.add(row("a", 111, 100, 36, 0, null, "3"));
+            assertThat(buffer.bufferedRecords()).isEqualTo(2);
+            buffer.add(row("a", 112, 100, 36, 0, null, "2"));
+            buffer.add(row("a", 113, 100, 7, 0, null));
+            final var committed = buffer.committedTransactions();
+            assertThat(committed).hasSize(1);
+            assertThat(read(committed.get(0))).containsExactly(ddl);
+            buffer.release(committed.get(0));
+            assertThat(buffer.completeWindow(115)).isEqualTo(115);
+        }
+    }
+
+    @Test
+    void shouldRetainDdlWithoutRecordSetIdUntilARollbackNeedsTheBoundary() {
+        final var ddl = row("ddl", 105, 100, 5, 0, "ALTER TABLE T ADD C INT", null);
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.add(ddl);
+            buffer.add(row("ddl", 106, 100, 7, 0, null));
+            assertThat(read(buffer.committedTransactions().get(0))).containsExactly(ddl);
+        }
+        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
+            buffer.add(ddl);
+            assertThatThrownBy(() -> buffer.add(row("ddl", 106, 100, 36, 0, null, "8")))
+                    .hasMessageContaining("rollback of a transaction containing DDL");
+        }
+    }
+
     @Test
     void shouldRetainAndReleaseExactlyTheMemoryBudgetWithoutCreatingSpillStorage() throws Exception {
         final var unusedPath = directory.resolve("unused");

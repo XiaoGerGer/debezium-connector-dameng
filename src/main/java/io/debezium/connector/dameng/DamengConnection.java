@@ -210,9 +210,6 @@ public class DamengConnection extends JdbcConnection {
         if (isStandbyMining()) {
             throw new ConnectException("Sample Dameng crash rollback evidence on the current primary");
         }
-        if (DamengCompatibilityMode.parse(getIniParameter("COMPATIBLE_MODE")) != DamengCompatibilityMode.NATIVE) {
-            throw new ConnectException("Incremental Dameng mining requires native COMPATIBLE_MODE=0");
-        }
         final var session = connection();
         if (identity != null) {
             validateUnchangedPrimary(identity);

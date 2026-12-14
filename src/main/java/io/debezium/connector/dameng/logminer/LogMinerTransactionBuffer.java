@@ -261,7 +261,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 // Tested DM versions identify terminal full rollback with operation
                 // 36, ROLL_BACK=1 and RS_ID=-1, even when the mined range omits START.
                 // Other rollback markers do not establish transaction completion.
-                if (incremental && tx.containsDdl) {
+                if (incremental && recordSetId < tx.maxDdlRecordSetId) {
                     throw incrementalFailure(row, "rollback of a transaction containing DDL");
                 }
                 tx.fullRollbackMarker = row.rollback() == 1 && "-1".equals(row.recordSetId());
@@ -283,7 +283,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
             default -> {
                 if (incremental || row.rollback() == 0) {
                     if (incremental) {
-                        tx.containsDdl |= eventType == EventType.DDL;
+                        if (eventType == EventType.DDL) {
+                            final long ddlRecordSetId = parseRecordSetId(row.recordSetId());
+                            // An unnumbered DDL is safe to commit, but cannot be ruled out of a rollback.
+                            tx.maxDdlRecordSetId = Math.max(tx.maxDdlRecordSetId, ddlRecordSetId < 0 ? Long.MAX_VALUE : ddlRecordSetId);
+                        }
                         tx.maxRecordSetId = Math.max(tx.maxRecordSetId, recordSetId);
                     }
                     final long bytes = estimatedBytes(row);
@@ -346,7 +350,14 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
     // DM emits decimal record sequence numbers. Accept signed int32 and unsigned uint32
     // encodings, reserving the literal -1 for the terminal rollback triple.
     static long recordSetId(LogMinerRow row) {
-        final String id = row.recordSetId();
+        final long id = parseRecordSetId(row.recordSetId());
+        if (id < 0) {
+            throw incrementalFailure(row, "invalid RS_ID");
+        }
+        return id;
+    }
+
+    private static long parseRecordSetId(String id) {
         if (id != null && !id.isEmpty() && id.length() <= 11) {
             final boolean negative = id.charAt(0) == '-';
             final int start = negative ? 1 : 0;
@@ -354,7 +365,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
             for (int i = start; i < id.length(); i++) {
                 final int digit = id.charAt(i) - '0';
                 if (digit < 0 || digit > 9) {
-                    throw incrementalFailure(row, "invalid RS_ID");
+                    return -1;
                 }
                 value = 10 * value + digit;
             }
@@ -362,7 +373,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 return negative ? 0x1_0000_0000L - value : value;
             }
         }
-        throw incrementalFailure(row, "invalid RS_ID");
+        return -1;
     }
 
     record RollbackBoundary(long lsn, long recordSetId) {
@@ -695,7 +706,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         private long commitLsn;
         private boolean fullRollbackMarker;
         private boolean carried;
-        private boolean containsDdl;
+        private long maxDdlRecordSetId = -1;
         private long maxRecordSetId = -1;
         private ArrayList<LogMinerRow> rows = new ArrayList<>();
         private Path file;
