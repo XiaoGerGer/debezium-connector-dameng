@@ -254,16 +254,11 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         tx.startLsn = Math.min(tx.startLsn, row.startLsn() > 0 ? row.startLsn() : row.lsn());
         tx.startLsn = Math.max(tx.startLsn, baselineLsn);
         switch (eventType) {
-            case COMMIT, XA_COMMIT -> {
-                tx.commitLsn = row.lsn();
-            }
+            case COMMIT, XA_COMMIT -> tx.commitLsn = row.lsn();
             case ROLLBACK -> {
                 // Tested DM versions identify terminal full rollback with operation
                 // 36, ROLL_BACK=1 and RS_ID=-1, even when the mined range omits START.
                 // Other rollback markers do not establish transaction completion.
-                if (incremental && recordSetId < tx.maxDdlRecordSetId) {
-                    throw incrementalFailure(row, "rollback of a transaction containing DDL");
-                }
                 tx.fullRollbackMarker = row.rollback() == 1 && "-1".equals(row.recordSetId());
                 if (incremental && tx.fullRollbackMarker) {
                     // Keep the terminal identity for contradiction/reuse checks, but free the quota immediately.
@@ -281,13 +276,9 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 // PRE_COMMIT alone does not complete a transaction.
             }
             default -> {
-                if (incremental || row.rollback() == 0) {
+                // Replay can already identify an undone DDL. Keep its transaction open until the terminal marker.
+                if (row.rollback() == 0 || (incremental && eventType != EventType.DDL)) {
                     if (incremental) {
-                        if (eventType == EventType.DDL) {
-                            final long ddlRecordSetId = parseRecordSetId(row.recordSetId());
-                            // An unnumbered DDL is safe to commit, but cannot be ruled out of a rollback.
-                            tx.maxDdlRecordSetId = Math.max(tx.maxDdlRecordSetId, ddlRecordSetId < 0 ? Long.MAX_VALUE : ddlRecordSetId);
-                        }
                         tx.maxRecordSetId = Math.max(tx.maxRecordSetId, recordSetId);
                     }
                     final long bytes = estimatedBytes(row);
@@ -324,7 +315,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
 
     private static long validateIncrementalRow(LogMinerRow row) {
         return switch (row.eventType()) {
-            case INSERT, UPDATE, DELETE -> recordSetId(row);
+            case INSERT, UPDATE, DELETE, DDL -> recordSetId(row);
             case ROLLBACK -> {
                 if (row.rollback() == 1 && "-1".equals(row.recordSetId())) {
                     yield -1;
@@ -332,7 +323,7 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
                 yield recordSetId(row);
             }
             case START -> -1;
-            case COMMIT, DDL, SEQUENCE_MODIFY -> {
+            case COMMIT, SEQUENCE_MODIFY -> {
                 if (row.rollback() != 0) {
                     throw incrementalFailure(row, "unverified rollback flag");
                 }
@@ -351,7 +342,8 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
     // encodings, reserving the literal -1 for the terminal rollback triple.
     static long recordSetId(LogMinerRow row) {
         final long id = parseRecordSetId(row.recordSetId());
-        if (id < 0) {
+        // An unnumbered DDL has no sequence to compare with a savepoint. Its rollback flag still applies.
+        if (id < 0 && row.eventType() != EventType.DDL) {
             throw incrementalFailure(row, "invalid RS_ID");
         }
         return id;
@@ -706,7 +698,6 @@ public final class LogMinerTransactionBuffer implements AutoCloseable {
         private long commitLsn;
         private boolean fullRollbackMarker;
         private boolean carried;
-        private long maxDdlRecordSetId = -1;
         private long maxRecordSetId = -1;
         private ArrayList<LogMinerRow> rows = new ArrayList<>();
         private Path file;

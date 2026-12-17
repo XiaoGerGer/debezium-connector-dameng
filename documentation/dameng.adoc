@@ -361,8 +361,16 @@ The packaged Kafka Connect worker and the former primary rejoining as a mining s
 The validated rollback workload uses ordinary INSERT, UPDATE and DELETE with `RLOG_APPEND_LOGIC=2`.
 The rev328319 Data Watch tests cover both capture roles in all four supported compatibility modes.
 Keep XA workloads on the default strategy. DMDSC is outside the supported connector topologies.
-Incremental mining stops before dispatch if it encounters an unverified operation such as batch UPDATE or LOB data, or needs to resolve rollback of DDL.
-On rev232765, successful `ALTER TABLE` statements can produce rollback markers in the DDL transaction. Incremental mining keeps buffered DDL and continues if the partial rollback boundary is at or after every buffered DDL record's `RS_ID`. It stops if a rollback can reach a DDL record or its `RS_ID` is unknown.
+Incremental mining stops before dispatch for unverified operations such as batch UPDATE or LOB data.
+Successful `ALTER TABLE` statements can produce rollback markers. A terminal marker with `OPERATION_CODE=36`, `ROLL_BACK=1` and `RS_ID='-1'` discards all buffered DDL and DML for that transaction, frees its payload and allows the safe replay position to advance.
+During replay, the connector excludes DDL already marked `ROLL_BACK=1`, tracks the transaction until it ends and delivers only the remaining changes on commit.
+
+The same savepoint rule applies to numbered DDL and DML. A partial rollback removes earlier changes in the same transaction whose unsigned 32-bit `RS_ID` exceeds the boundary. A complete DDL statement without a usable sequence survives a savepoint rollback. Its rollback flag and a full transaction rollback still take effect.
+
+Tests on rev232765 and rev328319 in native and Oracle compatibility modes showed that `ALTER TABLE ADD COLUMN` commits the previous transaction and invalidates its savepoints. With `DDL_AUTO_COMMIT=0`, the DDL and later DML can share a transaction. Rolling back to a savepoint after the DDL preserves the column and undoes the subsequent DML. The tests did not reproduce partial rollback of the DDL followed by a commit of the same transaction.
+
+On both builds with `DDL_AUTO_COMMIT=0`, rolling back a transaction after a successful `TRUNCATE TABLE` left the source table empty. When a BEFORE TRUNCATE trigger rejected the operation, the table kept its rows. Both cases produced DDL with `ROLL_BACK=1` and a full rollback marker. The connector discards both transactions, so downstream consumers can retain stale rows in the first case. Explicitly commit successful TRUNCATE operations on captured tables. A rollback might not restore the rows.
+
 To return to `reread`, restart the same connector with the updated configuration and retain its source offsets, schema history and continuous archive chain.
 
 The transaction cache defaults to 64 MiB of estimated memory, one million retained transaction metadata entries, 1 GiB of per-run spill files and 16 MiB of UTF-16 payload per SQL_REDO statement.
