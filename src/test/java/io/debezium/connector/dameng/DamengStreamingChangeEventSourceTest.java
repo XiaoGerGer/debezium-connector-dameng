@@ -288,6 +288,98 @@ class DamengStreamingChangeEventSourceTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void shouldDiscardFullyRolledBackDdlWithoutChangingSchemaOrPinningTheOffset(boolean alreadyRolledBack) throws Exception {
+        config = new DamengConnectorConfig(config.getConfig().edit()
+                .with("log.mining.transaction.strategy", "incremental").with("log.mining.batch.size", 10).build());
+        when(connection.readRecoveryState(any(), anyLong(), anyLong()))
+                .thenReturn(new DamengRecoveryState(new DamengRecoveryState.Generation(42L, 2L), 110L, Set.of()));
+        createSource();
+        final var polls = new AtomicInteger();
+        when(connection.latestArchivedLsn()).thenAnswer(invocation -> {
+            if (polls.incrementAndGet() > 2) {
+                running.set(false);
+            }
+            return 110L;
+        });
+        final var data = new HashMap<>(dml(106, 106, 108, 2));
+        data.put("RS_ID", "7");
+        final var history = List.of(
+                Map.<String, Object> of("SCN", 92L, "START_SCN", 92L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 6,
+                        "ROLL_BACK", alreadyRolledBack ? 1 : 0),
+                Map.<String, Object> of("SCN", 95L, "START_SCN", 92L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 5,
+                        "ROLL_BACK", alreadyRolledBack ? 1 : 0, "RS_ID", "5", "DATA_OBJ#", 7L, "SQL_REDO", "ALTER TABLE APP.T ADD C INT"),
+                Map.<String, Object> of("SCN", 105L, "START_SCN", 92L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 36,
+                        "ROLL_BACK", 1, "RS_ID", "-1"),
+                data, commit(108, 106, 2));
+        final List<Long> starts = new ArrayList<>();
+        doAnswer(invocation -> {
+            final long start = invocation.getArgument(0);
+            final long end = invocation.getArgument(1);
+            starts.add(start);
+            records(history.stream().filter(row -> (long) row.get("SCN") >= start && (long) row.get("SCN") <= end).toList());
+            return null;
+        }).when(connection).startLogMining(anyLong(), anyLong(), eq(false));
+        final var offset = new DamengOffsetContext(config, 90);
+
+        source.execute(context, new DamengPartition("dm"), offset);
+
+        assertThat(failure.get()).isNull();
+        assertThat(starts).containsExactly(90L, 101L);
+        assertThat(delivered).extracting(value -> value.get("change_lsn")).containsExactly(106L);
+        assertThat(schemaOffsets).isEmpty();
+        assertThat(schema.getTables().forTable(TABLE_ID).columnWithName("C")).isNull();
+        assertThat(offset.getLsn()).isEqualTo(110);
+        assertThat(metrics.getOpenTransactions()).isZero();
+        assertThat(metrics.getReconstructionSessions()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void shouldContinueAfterDdlUndoWithoutPublishingTheRolledBackColumn(boolean flaggedOnReplay) throws Exception {
+        config = new DamengConnectorConfig(config.getConfig().edit()
+                .with("log.mining.transaction.strategy", "incremental").with("log.mining.batch.size", 10).build());
+        when(connection.readRecoveryState(any(), anyLong(), anyLong()))
+                .thenReturn(new DamengRecoveryState(new DamengRecoveryState.Generation(42L, 2L), 110L, Set.of()));
+        final var polls = new AtomicInteger();
+        when(connection.latestArchivedLsn()).thenAnswer(invocation -> {
+            if (polls.incrementAndGet() > 2) {
+                running.set(false);
+            }
+            return 110L;
+        });
+        createSource();
+        final var data = new HashMap<>(dml(106, 106, 108, 2));
+        data.put("RS_ID", "7");
+        final var history = List.of(
+                Map.<String, Object> of("SCN", 92L, "START_SCN", 92L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 6),
+                Map.<String, Object> of("SCN", 95L, "START_SCN", 92L, "XID", new byte[]{ 1 }, "OPERATION_CODE", 5,
+                        "ROLL_BACK", flaggedOnReplay ? 1 : 0, "RS_ID", "5", "DATA_OBJ#", 7L, "SQL_REDO", "ALTER TABLE APP.T ADD C INT"),
+                Map.<String, Object> of("SCN", 104L, "START_SCN", 92L, "XID", new byte[]{ 1 },
+                        "OPERATION_CODE", 36, "RS_ID", flaggedOnReplay ? "5" : "4"),
+                commit(105, 92, 1),
+                data, commit(108, 106, 2));
+        final List<Long> starts = new ArrayList<>();
+        doAnswer(invocation -> {
+            final long start = invocation.getArgument(0);
+            final long end = invocation.getArgument(1);
+            starts.add(start);
+            records(history.stream().filter(row -> (long) row.get("SCN") >= start && (long) row.get("SCN") <= end).toList());
+            return null;
+        }).when(connection).startLogMining(anyLong(), anyLong(), eq(false));
+        final var offset = new DamengOffsetContext(config, 90);
+        source.execute(context, new DamengPartition("dm"), offset);
+
+        assertThat(failure.get()).isNull();
+        assertThat(starts).containsExactly(90L, 101L);
+        assertThat(delivered).extracting(value -> value.get("change_lsn")).containsExactly(106L);
+        assertThat(schemaOffsets).isEmpty();
+        assertThat(schema.getTables().forTable(TABLE_ID).columnWithName("C")).isNull();
+        assertThat(offset.getLsn()).isEqualTo(110);
+        assertThat(metrics.getOpenTransactions()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void shouldDiscardTheUnpublishedWindowWhenDatabaseRestartsDuringMining(boolean primaryStandby) throws Exception {
         when(connection.requiresDatabaseLineage()).thenReturn(primaryStandby);
         config = new DamengConnectorConfig(config.getConfig().edit().with("log.mining.transaction.strategy", "incremental").build());

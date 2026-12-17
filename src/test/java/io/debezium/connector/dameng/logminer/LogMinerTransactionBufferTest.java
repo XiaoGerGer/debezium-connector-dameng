@@ -251,7 +251,7 @@ class LogMinerTransactionBufferTest {
         for (var invalid : List.of(
                 row("bad", 111, 100, 36, 0, null, "-1"), row("bad", 111, 100, 36, 1, null, "4294967296"),
                 row("bad", 111, 100, 36, 0, null, null), row("bad", 111, 100, 1, 0, "bad", "-2147483649"),
-                row("bad", 111, 100, 2, 1, "bad", "abc"), row("bad", 111, 100, 5, 1, "DDL", "11"),
+                row("bad", 111, 100, 2, 1, "bad", "abc"),
                 row("bad", 111, 100, 4, 0, "batch", "11"), row("bad", 111, 100, 13, 0, "lob", "11"),
                 row("bad", 111, 100, 14, 0, "lob", "11"), row("bad", 111, 100, 15, 0, null, "11"),
                 row("bad", 111, 100, 38, 0, null, "11"), row("bad", 111, 100, 99, 0, null, "11"),
@@ -267,19 +267,91 @@ class LogMinerTransactionBufferTest {
         }
     }
 
-    @Test
-    void shouldRetainCleanDdlAndRejectUnverifiedDdlUndo() {
-        final var ddl = row("ddl", 105, 100, 5, 0, "alter table", "5");
-        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
-            buffer.add(ddl);
-            buffer.add(row("ddl", 106, 100, 7, 0, null));
-            assertThat(read(buffer.committedTransactions().get(0))).containsExactly(ddl);
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldApplyTheSameRollbackBoundaryToNumberedChangesAcrossWindows(LogMiningBufferType type) throws Exception {
+        for (int rollbackFlag : List.of(0, 1)) {
+            try (var buffer = incremental(type)) {
+                final var survivor = row("ddl", 116, 100, 1, 0, "later insert", "6");
+                buffer.add(row("ddl", 100, 100, 6, 0, null));
+                buffer.add(row("ddl", 105, 100, 5, 0, "ALTER TABLE T ADD C INT", "5"));
+                assertThat(buffer.completeWindow(110)).isEqualTo(100);
+                buffer.beginWindow();
+                buffer.add(row("ddl", 115, 100, 36, rollbackFlag, null, "4"));
+                assertThat(buffer.bufferedRecords()).isZero();
+                assertThat(buffer.openTransactions()).isOne();
+                buffer.add(survivor);
+                buffer.add(row("ddl", 118, 100, 7, 0, null));
+                final var committed = buffer.committedTransactions();
+                assertThat(committed).hasSize(1);
+                assertThat(read(committed.get(0))).containsExactly(survivor);
+                buffer.release(committed.get(0));
+                assertThat(buffer.completeWindow(120)).isEqualTo(120);
+                assertThat(buffer.memoryBytes()).isZero();
+                assertThat(buffer.diskBytes()).isZero();
+            }
+            assertEmptyDirectory();
         }
-        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
-            buffer.add(ddl);
-            assertThatThrownBy(() -> buffer.add(row("ddl", 106, 100, 36, 0, null, "4")))
-                    .hasMessageContaining("XID=ddl").hasMessageContaining("operation=36");
-            assertThatThrownBy(() -> buffer.completeWindow(110)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldDiscardDdlOnFullRollbackAcrossWindows(LogMiningBufferType type) throws Exception {
+        for (String ddlRecordSetId : List.of("5", "4294967295", "-2", "unknown")) {
+            try (var buffer = incremental(type)) {
+                buffer.add(row("ddl", 100, 100, 6, 0, null));
+                buffer.add(row("ddl", 105, 100, 5, 0, "ALTER TABLE T ADD C INT", ddlRecordSetId));
+                assertThat(buffer.spilledTransactions()).isEqualTo(type == LogMiningBufferType.MEMORY ? 0 : 1);
+                assertThat(buffer.completeWindow(110)).isEqualTo(100);
+                buffer.beginWindow();
+                buffer.add(row("ddl", 115, 100, 36, 1, null, "-1"));
+                assertThat(buffer.openTransactions()).isZero();
+                assertThat(buffer.openTransactionDetails()).isEmpty();
+                assertThat(buffer.committedTransactions()).isEmpty();
+                assertThat(buffer.bufferedRecords()).isZero();
+                assertThat(buffer.diskBytes()).isZero();
+                assertThat(buffer.requiresReconstruction()).isFalse();
+                assertThat(buffer.completeWindow(120)).isEqualTo(120);
+                assertThat(buffer.memoryBytes()).isZero();
+            }
+            assertEmptyDirectory();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldDiscardDdlAlreadyMarkedRolledBackOnReplay(LogMiningBufferType type) throws Exception {
+        try (var buffer = incremental(type)) {
+            buffer.add(row("ddl", 100, 100, 6, 1, null));
+            buffer.add(row("ddl", 105, 100, 5, 1, "ALTER TABLE T ADD C INT", null));
+            buffer.add(row("ddl", 110, 100, 36, 1, null, "-1"));
+            assertThat(buffer.committedTransactions()).isEmpty();
+            assertThat(buffer.openTransactions()).isZero();
+            assertThat(buffer.bufferedRecords()).isZero();
+            assertThat(buffer.diskBytes()).isZero();
+            assertThat(buffer.completeWindow(120)).isEqualTo(120);
+            assertThat(buffer.memoryBytes()).isZero();
+        }
+        assertEmptyDirectory();
+    }
+
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldExcludeDdlMarkedRolledBackAndCommitTheRemainingChanges(LogMiningBufferType type) {
+        try (var buffer = incremental(type)) {
+            buffer.add(row("ddl", 100, 100, 6, 0, null));
+            buffer.add(row("ddl", 105, 100, 5, 1, "ALTER TABLE T ADD C INT", "5"));
+            assertThat(buffer.committedTransactions()).isEmpty();
+            assertThat(buffer.completeWindow(110)).isEqualTo(100);
+            buffer.beginWindow();
+            final var valid = row("ddl", 113, 100, 1, 0, "valid", "6");
+            buffer.add(valid);
+            buffer.add(row("ddl", 115, 100, 7, 0, null));
+            final var committed = buffer.committedTransactions();
+            assertThat(committed).hasSize(1);
+            assertThat(read(committed.get(0))).containsExactly(valid);
+            buffer.release(committed.get(0));
+            assertThat(buffer.completeWindow(120)).isEqualTo(120);
         }
     }
 
@@ -308,18 +380,26 @@ class LogMinerTransactionBufferTest {
         }
     }
 
-    @Test
-    void shouldRetainDdlWithoutRecordSetIdUntilARollbackNeedsTheBoundary() {
-        final var ddl = row("ddl", 105, 100, 5, 0, "ALTER TABLE T ADD C INT", null);
-        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
-            buffer.add(ddl);
-            buffer.add(row("ddl", 106, 100, 7, 0, null));
-            assertThat(read(buffer.committedTransactions().get(0))).containsExactly(ddl);
-        }
-        try (var buffer = incremental(LogMiningBufferType.MEMORY)) {
-            buffer.add(ddl);
-            assertThatThrownBy(() -> buffer.add(row("ddl", 106, 100, 36, 0, null, "8")))
-                    .hasMessageContaining("rollback of a transaction containing DDL");
+    @ParameterizedTest
+    @EnumSource(LogMiningBufferType.class)
+    void shouldRetainUnnumberedDdlWhenUndoingLaterDml(LogMiningBufferType type) throws Exception {
+        for (String id : new String[]{ null, "", "unknown", "-1" }) {
+            try (var buffer = incremental(type)) {
+                final var ddl = row("ddl", 105, 100, 5, 0, "ALTER TABLE T ADD C INT", id);
+                buffer.add(ddl);
+                buffer.add(row("ddl", 106, 100, 1, 0, "undo", "9"));
+                assertThat(buffer.completeWindow(110)).isEqualTo(100);
+                buffer.beginWindow();
+                buffer.add(row("ddl", 111, 100, 36, 0, null, "8"));
+                buffer.add(row("ddl", 112, 100, 7, 0, null));
+                final var committed = buffer.committedTransactions();
+                assertThat(committed).hasSize(1);
+                assertThat(read(committed.get(0))).containsExactly(ddl);
+                buffer.release(committed.get(0));
+                assertThat(buffer.completeWindow(115)).isEqualTo(115);
+                assertThat(buffer.diskBytes()).isZero();
+            }
+            assertEmptyDirectory();
         }
     }
 

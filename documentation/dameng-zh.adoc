@@ -757,7 +757,15 @@ Connector 只读取归档 REDO，未归档尾部会增加延迟。LSN 是日志�
 `log.mining.transaction.strategy=incremental` 可用于单机和单实例成员组成的 Data Watch 物理主备（`N_EP=1`）。运行中的任务保存未提交事务，下个窗口从上次扫描位置之后开始，使用 redo 的回滚标记处理保存点和整笔回滚。
 通过 `SELECT ID_CODE;` 核对完整构建号。主备长事务、保存点回滚、重启和切换覆盖 `03134284194-20240621-232765-20108` 与 `03134284194-20260521-328319-20108`。打包 Kafka Connect worker 以及旧主故障后重新作为采集备库加入的场景在 rev328319 上验证。
 适用工作负载为 `RLOG_APPEND_LOGIC=2` 下的普通本地 INSERT、UPDATE、DELETE。支持 `COMPATIBLE_MODE=0`、`2`、`4` 和 `7`，rev328319 上的主库和备库采集均覆盖这四种模式。XA 使用默认策略。DMDSC 不在连接器支持的拓扑范围内。
-在 rev232765 上，成功执行的 `ALTER TABLE` 也可能在含 DDL 的事务中产生回滚标记。部分回滚的边界 `RS_ID` 大于或等于缓存中的每条 DDL 的 `RS_ID` 时，增量策略保留这些 DDL 并继续挖掘。回滚可能影响 DDL 或无法确定 DDL 的 `RS_ID` 时停止。
+成功执行的 `ALTER TABLE` 也可能产生回滚标记。遇到 `OPERATION_CODE=36`、`ROLL_BACK=1`、`RS_ID='-1'` 的整笔回滚标记时，增量策略丢弃该事务的全部 DDL 和 DML，释放缓存并允许安全重放位点推进。
+重放时，连接器排除已标记 `ROLL_BACK=1` 的 DDL，继续跟踪该事务，提交时仅发布剩余的有效变更。
+
+部分回滚只撤销同一事务中早于回滚标记且 `RS_ID` 大于回滚边界的变更。DDL 和 DML 使用同一规则，序号按无符号 32 位比较。对于无法解析序号的完整 DDL，保存点回滚保留这条记录，显式回滚标志和整笔回滚仍有效。
+
+在 rev232765 和 rev328319 的原生及 Oracle 兼容模式下，实测 `ALTER TABLE ADD COLUMN` 执行前会先提交原事务，原保存点失效。`DDL_AUTO_COMMIT=0` 时，加列与之后的 DML 可以处于同一事务，回滚到加列后的保存点会保留新列，撤销保存点后的 DML。实测未见部分回滚撤销加列后同一事务继续提交。
+
+在上述两个构建上，`DDL_AUTO_COMMIT=0` 时，成功执行 `TRUNCATE TABLE` 后再执行整笔回滚，源表仍为空。若 BEFORE TRUNCATE 触发器在清表前拒绝执行，源表保留原数据。两种情形均可产生带 `ROLL_BACK=1` 的 DDL 和整笔回滚标记。连接器按事务日志丢弃这两类记录，第一种情形可能使下游保留已清空的数据。对采集表执行清表操作时，应显式提交成功的 TRUNCATE，避免依赖回滚恢复数据。
+
 主备部署在 `database.hosts` 填写两个成员地址，通过 `database.capture.role=primary` 或 `standby` 选择采集端。两种角色均须能读取当前主库的 `V$RECV_ROLLBACK_TRX`。
 已有主备任务可保留 Connector 名称、offset、schema history 和覆盖该 offset 的归档，将策略从 `reread` 改为 `incremental` 后重启任务。
 角色切换或实例重启后，任务按重试配置从持久化安全位点重放，并核对数据库家族、主库打开历史和归档连续性。备库采集还会核对主备两端的主库历史，并以备库已经回放的位置限制扫描上界。
